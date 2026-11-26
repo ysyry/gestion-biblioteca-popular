@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from: str = ""               # remitente (ej: biblioteca@dominio.org)
     smtp_from_name: str = "Biblioteca Popular Osvaldo Bayer"
+    # A dónde llegan las respuestas de los socios (Reply-To). Si queda vacío se usa
+    # SMTP_FROM/SMTP_USER cuando es distinto del remitente (ej: el remitente de Resend
+    # no tiene casilla y las respuestas se perdían).
+    mail_reply_to: str = ""
     smtp_use_tls: bool = True         # STARTTLS (puerto 587)
     # Seguridad: si está en True, NO envía de verdad (simula). Pasar a False para enviar.
     mail_dry_run: bool = True

@@ -965,6 +965,20 @@ async def mail_etiquetas(_: Sesion = Depends(requiere(permisos.MAILS))):
     return etiquetas.catalogo()
 
 
+@router.get("/mail/socios-todos", tags=["mail"])
+async def mail_socios_todos(repo: KohaRepository = Depends(get_repository),
+                            _: Sesion = Depends(requiere(permisos.MAILS))):
+    """Todos los socios que no están de baja, con email: para avisos generales que
+    tienen que llegarle a todos, tengan o no libros en préstamo."""
+    rows = await repo.run_sql(
+        "SELECT cardnumber, surname, firstname, "
+        "COALESCE(NULLIF(TRIM(email),''), NULLIF(TRIM(emailpro),''), NULLIF(TRIM(B_email),'')) AS email, "
+        "categorycode FROM borrowers")
+    bajas = auto_mail.BAJA_CATS
+    return [r for r in rows if r.get("cardnumber") and r.get("email")
+            and (r.get("categorycode") or "").strip() not in bajas]
+
+
 @router.post("/mail/send", tags=["mail"])
 async def mail_send(body: MailSendRequest, ses: Sesion = Depends(requiere(permisos.MAILS))):
     """Envía (o simula) una campaña de mail a los destinatarios seleccionados.

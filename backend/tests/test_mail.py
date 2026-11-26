@@ -94,3 +94,48 @@ async def test_send_campaign_resend(monkeypatch):
     res = await mail.send_campaign("S", "B", [{"email": "a@b.com", "vars": {}}], dry_run=False)
     assert res["enviados"] == 1
     assert "biblioteca@dominio.org" in usados["from"]
+
+
+# ── Reply-To: que las respuestas de los socios lleguen a una casilla real ──
+def test_reply_to_explicito_manda(monkeypatch):
+    monkeypatch.setattr(mail.settings, "mail_reply_to", "biblio@gmail.com")
+    monkeypatch.setattr(mail.settings, "smtp_from", "otro@gmail.com")
+    assert mail.reply_to_addr("biblioteca@dominio.org") == "biblio@gmail.com"
+
+
+def test_reply_to_cae_al_gmail_si_el_remitente_es_otro(monkeypatch):
+    monkeypatch.setattr(mail.settings, "mail_reply_to", "")
+    monkeypatch.setattr(mail.settings, "smtp_from", "biblio@gmail.com")
+    assert mail.reply_to_addr("biblioteca@dominio.org") == "biblio@gmail.com"
+    # Si el remitente ya es la casilla, no hace falta Reply-To.
+    assert mail.reply_to_addr("Biblio@gmail.com") == ""
+
+
+def test_build_mime_pone_reply_to():
+    m = {"subject": "S", "from": "a@x.org", "to": "s@y.com", "plain": "p", "html": "<p>h</p>",
+         "reply_to": "biblio@gmail.com"}
+    assert mail._build_mime(m)["Reply-To"] == "biblio@gmail.com"
+    assert mail._build_mime({**m, "reply_to": ""})["Reply-To"] is None
+
+
+def test_resend_manda_reply_to(monkeypatch):
+    monkeypatch.setattr(mail.settings, "resend_api_key", "re_test")
+    enviados = []
+
+    class FakeResp:
+        status_code = 200
+        def json(self): return {"id": "x"}
+
+    class FakeClient:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def post(self, url, json, headers):
+            enviados.append(json); return FakeResp()
+
+    import httpx
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    m = {"subject": "S", "from": "a@x.org", "to": "s@y.com", "plain": "p", "html": "h",
+         "reply_to": "biblio@gmail.com"}
+    assert mail._send_resend([m])[0]["status"] == "sent"
+    assert enviados[0]["reply_to"] == ["biblio@gmail.com"]

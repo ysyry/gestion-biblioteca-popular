@@ -148,6 +148,8 @@ def _build_mime(m: dict) -> MIMEMultipart:
     msg["Subject"] = m["subject"]
     msg["From"] = m["from"]
     msg["To"] = m["to"]
+    if m.get("reply_to"):
+        msg["Reply-To"] = m["reply_to"]
     msg.attach(MIMEText(m["plain"], "plain", "utf-8"))
     msg.attach(MIMEText(m["html"], "html", "utf-8"))
     return msg
@@ -207,6 +209,8 @@ def _send_resend(messages: list[dict]) -> list[dict]:
         for m in messages:
             payload = {"from": m["from"], "to": [m["to"]], "subject": m["subject"],
                        "html": m["html"], "text": m["plain"]}
+            if m.get("reply_to"):
+                payload["reply_to"] = [m["reply_to"]]
             try:
                 r = client.post("https://api.resend.com/emails", json=payload, headers=headers)
                 if r.status_code in (200, 201):
@@ -221,6 +225,20 @@ def _send_resend(messages: list[dict]) -> list[dict]:
             except Exception as exc:  # noqa: BLE001
                 results.append(_res(m, "error", str(exc)))
     return results
+
+
+def reply_to_addr(from_addr: str) -> str:
+    """Dirección a la que vuelven las respuestas de los socios.
+
+    MAIL_REPLY_TO manda; si no está, el mail de la biblioteca (SMTP_FROM/SMTP_USER)
+    cuando no coincide con el remitente. Sin esto, contestar un mail mandado por
+    Resend iba al remitente del dominio, que no tiene casilla: la respuesta se perdía.
+    """
+    rt = (settings.mail_reply_to or "").strip()
+    if rt:
+        return rt
+    casilla = (settings.smtp_from or settings.smtp_user or "").strip()
+    return casilla if casilla and casilla.lower() != (from_addr or "").strip().lower() else ""
 
 
 async def send_campaign(
@@ -244,6 +262,7 @@ async def send_campaign(
     provider = (settings.mail_provider or "smtp").lower()
     from_addr = (settings.mail_from if provider == "resend" else "") or settings.smtp_from or settings.smtp_user
     from_hdr = formataddr((settings.smtp_from_name, from_addr))
+    reply_to = reply_to_addr(from_addr)
     prepared: list[dict] = []
     results: list[dict] = []
 
@@ -257,7 +276,7 @@ async def send_campaign(
             continue
         tpl = r.get("body") or body_tpl
         prepared.append({
-            "to": to_addr, "from": from_hdr, "idx": i, "nombre": nombre,
+            "to": to_addr, "from": from_hdr, "reply_to": reply_to, "idx": i, "nombre": nombre,
             "subject": render(r.get("subject") or subject_tpl, variables),
             "plain": render(tpl, variables),
             "html": _wrap_html(render_html(tpl, variables, r.get("html")), r.get("track_url")),

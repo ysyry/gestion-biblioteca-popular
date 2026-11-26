@@ -907,6 +907,7 @@
               Atajos:
               <span class="pill" id="addOverdue">+ Agregar socios con vencidos</span>
               <span class="pill" id="addUpcoming">+ Agregar socios con préstamos activos</span>
+              <span class="pill" id="addAll">+ Agregar todos los socios</span>
             </div>
             <div id="mailSearchResults" class="scrolllist"></div>
             <div id="recipList" class="recip-box"></div>
@@ -2556,6 +2557,28 @@ async function addByStatus(kind, btn){
   finally { restore(); }
 }
 
+// Todos los socios que no están de baja y tienen email, tengan o no libros en préstamo
+// (avisos generales). A los que sí tienen préstamos se les cargan igual sus libros.
+async function addAllSocios(btn){
+  const restore=btnBusy(btn,"Cargando…");
+  try {
+    const [socios, prest]=await Promise.all([api("/api/mail/socios-todos"), api("/api/loans/contact")]);
+    const byCard={};
+    prest.forEach(o=>{ if(o.cardnumber) (byCard[o.cardnumber]=byCard[o.cardnumber]||[]).push(o); });
+    let agregados=0;
+    socios.forEach(s=>{
+      if(recipients.some(x=>x.carnet===s.cardnumber)) return;
+      const res=ctxFromContact(byCard[s.cardnumber]||[]);
+      recipients.push({carnet:s.cardnumber,nombre:s.firstname,apellido:s.surname,
+        email:s.email, ctx:res.vars, books:res.books});
+      agregados++;
+    });
+    renderRecipients(); updatePreview();
+    msg($("panelMsg"), agregados ? `Se agregaron ${agregados} socio(s) con email.` : "No hay socios nuevos para agregar (ya estaban todos).","");
+  } catch(err){ msg($("panelMsg"),err.message,"error"); }
+  finally { restore(); }
+}
+
 function updatePreview(){
   const r=recipients[0];
   const v=r?recipVars(r):{nombre:"Nombre",apellido:"Apellido",carnet:"0000",email:"socio@email.com"};
@@ -2630,6 +2653,7 @@ $("mailSearchBtn").addEventListener("click", mailDoSearch);
 $("mailSearch").addEventListener("keydown",e=>{ if(e.key==="Enter") mailDoSearch(); });
 $("addOverdue").addEventListener("click", (e)=>addByStatus("overdue", e.currentTarget));
 $("addUpcoming").addEventListener("click", (e)=>addByStatus("upcoming", e.currentTarget));
+$("addAll").addEventListener("click", (e)=>addAllSocios(e.currentTarget));
 $("clearRecip").addEventListener("click", ()=>{ if(recipients.length){ recipients=[]; renderRecipients(); updatePreview(); } });
 $("mailSubject").addEventListener("input", updatePreview);
 $("mailBody").addEventListener("input", updatePreview);
