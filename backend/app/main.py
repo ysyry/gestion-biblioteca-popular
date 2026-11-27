@@ -129,6 +129,10 @@ try:
         # Las reservas que Google no aceptó (caído, sin permiso) se reintentan solas.
         _scheduler.add_job(calendario_google.reintentar_pendientes, "interval", minutes=15,
                            id="google_reservas", replace_existing=True)
+        # Los datos de socios (Koha tarda) se mantienen frescos para Mails y Hoy.
+        _scheduler.add_job(auto_mail.precargar, "interval", minutes=10,
+                           id="precargar_socios", replace_existing=True)
+        asyncio.create_task(auto_mail.precargar())
         # Una vez por día, si aparecieron errores nuevos en la app, un mail a quien la mantiene.
         from . import telemetria
         _scheduler.add_job(telemetria.avisar_errores_nuevos, "cron", hour=_hour, minute=5,

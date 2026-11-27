@@ -4535,7 +4535,8 @@ async function runAuto(real){
   } else {
     await autoFlush();
     let n=null;
-    if(esS){ await refrescarAud(true); n = autoAud && !autoAud.error ? autoAud.recibe : null; }
+    // Usa los datos precargados (de hace unos minutos como mucho): el envío vuelve a leer todo.
+    if(esS){ await refrescarAud(false); n = autoAud && !autoAud.error ? autoAud.recibe : null; }
     if(esS && n===0){ res.innerHTML='<div class="msg error">Todavía no le llega a ningún socio: elegí a quiénes en «Para».</div>'; return; }
     const quien = esS ? (n==null ? "los socios elegidos" : `<b>${plural(n,"socio")}</b>`) : `<b>${esc(autoDraft.to||"el mail de la biblioteca")}</b>`;
     if(!(await uiConfirm({title:"Enviar ahora", message:`Vas a mandar «${esc(autoDraft.subject||autoDraft.nombre)}» <b>de verdad</b> a ${quien}.`, ok:"Enviar", danger:true}))) return;
@@ -4560,7 +4561,7 @@ async function runAuto(real){
   finally {
     restore(); loadAutoHistory(autoSel);
     if(real){ try { const c=await api("/api/auto/config"); autoCfg._ultimo=c._ultimo||{}; autoCfg._last_run=c._last_run||{}; renderAutoTabs(); } catch(_){} }
-    if(esS && real) refrescarAud(true);
+    if(esS && real) refrescarAud(false);
   }
 }
 

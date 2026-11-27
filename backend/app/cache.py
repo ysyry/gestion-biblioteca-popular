@@ -70,6 +70,11 @@ async def cached(key: str, ttl: float, factory, swr: bool = False):
         return val
 
 
+def put(key: str, val) -> None:
+    """Guarda un valor ya calculado (lo usan las precargas en segundo plano)."""
+    _store[key] = (val, time.time())
+
+
 def invalidate(prefix: str = "") -> int:
     n = 0
     for k in list(_store):

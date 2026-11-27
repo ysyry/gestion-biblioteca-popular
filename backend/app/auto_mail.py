@@ -552,10 +552,22 @@ async def _socios_recipients(rep: dict) -> dict:
 
 
 async def _datos_cacheados(rep: dict, fresco: bool) -> dict:
-    """Para la pantalla (no para enviar): un minuto de caché, así tocar los grupos es ágil."""
+    """Para la pantalla (no para enviar): así tocar los grupos es ágil."""
     if fresco:
         cache.invalidate("auto_socios_datos")
-    return await cache.cached("auto_socios_datos", 60, lambda: _datos_socios(True, estricto=False))
+    # Koha tarda (40 s o más en juntar préstamos y socios): la pantalla usa lo último que
+    # se juntó, aunque tenga unos minutos, y lo renueva por detrás. Se precarga al arrancar
+    # y cada 10 minutos (`precargar`). Al ENVIAR se vuelve a leer todo en el momento.
+    return await cache.cached("auto_socios_datos", 600, lambda: _datos_socios(True, estricto=False), swr=True)
+
+
+async def precargar() -> None:
+    """Junta los datos de socios en segundo plano, sin borrar los anteriores mientras tanto."""
+    try:
+        cache.put("auto_socios_datos", await _datos_socios(True, estricto=False))
+        logger.info("Datos de socios precargados para Mails y Hoy.")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No se pudieron precargar los datos de socios: %s", exc)
 
 
 def _es_baja(c: str, members: dict, cm: dict) -> bool:
