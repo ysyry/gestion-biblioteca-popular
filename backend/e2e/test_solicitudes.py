@@ -687,8 +687,8 @@ def test_el_calendario_muestra_las_reservas_aprobadas(marta: Page):
     expect(cont.locator(".day-sec", has=page.locator(".day-head.today")).locator(".ev2")) \
         .to_contain_text("Asamblea de Prensa")
 
-    # Desde el calendario se puede pedir un espacio.
-    cont.locator("#agPedir").click()
+    # Desde el calendario se puede pedir un espacio (el botón está arriba, junto al título).
+    page.locator("#pageActions #agPedir").click()
     expect(page.locator("#solicitudesView")).to_be_visible()
     expect(page.locator("#solForm")).to_contain_text("Solicitar un espacio")
 
@@ -738,9 +738,9 @@ def test_los_avisos_quedan_en_el_historial_de_envios(marta: Page, bibliotecaria:
     page.locator('button[data-origen="avisos"]').click()
     fila = page.locator("#enviosLista .hist-item", has_text="Aprobado: Taller de radio")
     expect(fila).to_have_count(1)
-    expect(fila.locator(".auto-badge")).to_have_text(["Aviso de solicitud", "Al resolver"])
-    expect(fila).to_contain_text("por biblio")
-    expect(fila).to_contain_text("Enviados: 1")
+    expect(fila.locator(".hist-tit small")).to_contain_text("Aviso de solicitud · Al resolver · por biblio")
+    expect(fila.locator(".hist-m").first).to_contain_text("1")
+    expect(fila).to_contain_text("llegaron")
     fila.locator(".hist-toggle").click()
     expect(fila.locator(".hist-dest")).to_contain_text(MAIL_MARTA)
 

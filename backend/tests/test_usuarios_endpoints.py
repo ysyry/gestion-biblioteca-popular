@@ -32,7 +32,7 @@ def test_me_trae_rol_permisos_y_secciones(como):
     assert d["rol"] == "comision"
     assert d["rol_etiqueta"] == "Comisión Directiva"
     assert permisos.KOHA in d["permisos"]
-    assert [s["id"] for s in d["secciones"]][0] == "stats"
+    assert [s["id"] for s in d["secciones"]][0] == "hoy"
 
 
 def test_me_de_subcomision_ve_lo_institucional(como):
@@ -40,7 +40,7 @@ def test_me_de_subcomision_ve_lo_institucional(como):
     assert [s["id"] for s in d["secciones"]] == ["actualidad", "agenda", "solicitudes", "mias"]
     assert d["subcomision"] == "Prensa"
     # Nada de socios, cuotas, mails ni usuarios; de los registros, solo los suyos
-    assert [e["titulo"] for e in d["menu"]] == ["Lo que anda pasando", "Agenda"]
+    assert [e["titulo"] for e in d["menu"]] == ["Hoy", "Agenda"]   # en Hoy, solo "Lo que anda pasando"
 
 
 # ── ABM ─────────────────────────────────────────────────────────────────────

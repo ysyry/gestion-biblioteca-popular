@@ -6,6 +6,7 @@ App:     http://localhost:8000/
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -33,6 +34,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _anotar_errores(request, call_next):
+    """Un error que se le escapa al servidor (500) queda anotado en «Uso y errores»."""
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        from . import telemetria
+        await asyncio.to_thread(telemetria.error_del_servidor, request.url.path, exc)
+        raise
 
 
 @app.middleware("http")
@@ -117,6 +129,10 @@ try:
         # Las reservas que Google no aceptó (caído, sin permiso) se reintentan solas.
         _scheduler.add_job(calendario_google.reintentar_pendientes, "interval", minutes=15,
                            id="google_reservas", replace_existing=True)
+        # Una vez por día, si aparecieron errores nuevos en la app, un mail a quien la mantiene.
+        from . import telemetria
+        _scheduler.add_job(telemetria.avisar_errores_nuevos, "cron", hour=_hour, minute=5,
+                           id="avisar_errores", replace_existing=True)
         _scheduler.start()
         logging.getLogger("main").info(
             "Programador activo (chequeo diario %02d:00, tz=%s).", _hour, _tz or "servidor")

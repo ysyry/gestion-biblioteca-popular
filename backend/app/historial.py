@@ -177,6 +177,35 @@ def listar(origen: str | None = None, report_id: str | None = None, limit: int =
     return items[:limit]
 
 
+def _carnet(x) -> str:
+    x = str(x or "").strip()
+    return x.lstrip("0") or x
+
+
+def de_socio(carnet: str, limite: int = 8, revisar: int = 60) -> list[dict]:
+    """Los últimos envíos de verdad (manuales o automáticos) que incluyeron a un socio.
+
+    Para la ficha: "Mails que le mandamos". Mira los `revisar` envíos más recientes
+    (las pruebas y los simulados no cuentan) y se queda con los `limite` primeros.
+    """
+    c = _carnet(carnet)
+    if not c:
+        return []
+    out: list[dict] = []
+    for r in _read_index()[:revisar]:
+        if r.get("test_to") or r.get("dry_run") or r.get("ok") is False:
+            continue
+        run = storage.get(_run_key(r.get("run_id", ""))) or {}
+        d = next((d for d in run.get("destinatarios") or [] if _carnet(d.get("carnet")) == c), None)
+        if d:
+            out.append({"ts": r.get("ts"), "titulo": r.get("titulo") or "", "origen": r.get("origen"),
+                        "run_id": r.get("run_id"), "status": d.get("status"),
+                        "abrio": bool(d.get("opened_at")), "detalle": d.get("detail") or ""})
+            if len(out) >= limite:
+                break
+    return out
+
+
 def get_run(run_id: str) -> dict | None:
     """Detalle de un envío, con el mensaje de cada destinatario ya renderizado."""
     run = storage.get(_run_key(run_id))

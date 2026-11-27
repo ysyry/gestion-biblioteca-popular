@@ -26,8 +26,16 @@ def entrar(page: Page, usuario: str, clave: str) -> None:
     expect(page.locator("#userLabel")).not_to_be_empty()
 
 
+# Secciones que ya no están en el menú pero se abren desde otra pantalla
+# (ej.: las notas, desde la tarea "notas sin resolver" de Hoy).
+FUERA_DEL_MENU = {"notas"}
+
+
 def ir_a(page: Page, seccion: str) -> None:
     """Abre una sección del menú (despliega su grupo si hace falta)."""
+    if seccion in FUERA_DEL_MENU:
+        page.evaluate(f"selectTab('{seccion}')")
+        return
     boton = page.locator(f'#tabs button[data-tab="{seccion}"]')
     if not boton.is_visible():
         grupo = page.locator("#tabs .tab-grupo",

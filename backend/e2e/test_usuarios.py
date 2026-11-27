@@ -465,7 +465,7 @@ def test_lo_que_distingue_a_cada_rol_en_el_menu(browser, base_url):
     assert "pizarron" in menus["bibliotecaria"]
     assert menus["comision"] == menus["bibliotecaria"] - {"pizarron"}
     assert "usuarios" not in menus["subcomision"]
-    assert not {"loans", "members", "mails", "cuotas", "stats"} & menus["subcomision"]
+    assert not {"loans", "members", "auto", "cuotas", "stats"} & menus["subcomision"]
     assert {"agenda", "solicitudes", "mias", "actualidad"} <= menus["subcomision"]
 
 

@@ -218,3 +218,18 @@ def test_endpoints_de_punta_a_punta(como):
     assert laura.delete(f"/api/pizarron/{n['id']}").json() == {"ok": True}
     assert laura.delete(f"/api/pizarron/{n['id']}").status_code == 404
     assert laura.get("/api/pizarron?semana=nada").status_code == 400
+
+
+def test_mirar_desde_hoy_no_da_las_novedades_por_vistas(como, reloj):
+    """La pantalla Hoy muestra el pizarrón con ?visita=false: el aviso del menú sigue."""
+    laura = como(usuario="laura")
+    laura.get("/api/pizarron")                               # Laura entra al pizarrón
+    reloj.ir(2026, 9, 17)                                    # más tarde, Flor escribe
+    flor = como(usuario="flor")
+    flor.post("/api/pizarron", json={"texto": "Llegaron las donaciones"})
+    laura = como(usuario="laura")
+    assert laura.get("/api/pizarron/novedades").json()["nuevas"] == 1
+    assert laura.get("/api/pizarron?visita=false").status_code == 200
+    assert laura.get("/api/pizarron/novedades").json()["nuevas"] == 1     # sigue siendo novedad
+    laura.get("/api/pizarron")
+    assert laura.get("/api/pizarron/novedades").json()["nuevas"] == 0

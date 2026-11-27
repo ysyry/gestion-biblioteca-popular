@@ -28,7 +28,8 @@ def _recorrer(page: Page):
     assert secciones, "El menú quedó vacío"
     for s in secciones:
         ir_a(page, s)
-        expect(page.locator("#pageTitle")).not_to_be_empty()
+        if s != "hoy":                                        # en Hoy el saludo hace de título
+            expect(page.locator("#pageTitle")).not_to_be_empty()
         # Ninguna sección se queda mostrando un error del servidor.
         expect(page.locator("#panelMsg .msg.error")).to_have_count(0)
     return secciones
@@ -36,7 +37,7 @@ def _recorrer(page: Page):
 
 def test_bibliotecaria_recorre_todo_el_menu(bibliotecaria: Page):
     secciones = _recorrer(bibliotecaria)
-    for s in ("mails", "auto", "envios", "loans", "members", "cuotas", "usuarios"):
+    for s in ("hoy", "auto", "envios", "loans", "members", "cuotas", "stats", "usuarios"):
         assert s in secciones
 
 

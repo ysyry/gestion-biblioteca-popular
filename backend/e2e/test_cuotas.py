@@ -232,65 +232,98 @@ def test_ponerse_al_dia_cambia_los_totales_y_el_cruce(bibliotecaria: Page):
     page.locator('#cuFiltro button[data-f="deuda"]').click()
     expect(_nombres(page)).to_have_text(["López, Carla", "Díaz, Diego"])
 
-    # En el cruce de Socios, Ana pasa de "retira y debe" a "al día y retira".
+    # En Socios, Ana deja de estar entre los que "sacan libros y deben cuota".
     ir_a(page, "members")
-    expect(page.locator('.matrix .cell[data-k="aldia_ret"] .n')).to_have_text("2")
-    expect(page.locator('.matrix .cell[data-k="deuda_ret"] .n')).to_have_text("1")
+    expect(page.locator('#cruceSection [data-lista="deuda_ret"] .la-n')).to_have_text("1")
 
 
-# ── Cruce Koha–planilla (sección Socios) ────────────────────────────────────
-def test_cruce_koha_planilla(bibliotecaria: Page):
+# ── Socios: el padrón y las listas para actuar ─────────────────────────────
+def test_padron_de_socios(bibliotecaria: Page):
     page = bibliotecaria
     ir_a(page, "members")
-    cruce = page.locator("#cruceSection")
-    expect(cruce.locator("h3")).to_have_text("Cruce con la planilla de cuotas (2026)")
-    # Diego está de baja en Koha: no cuenta.
-    expect(_kpi(page, "#cruceSection", "Socios activos en Koha")).to_have_text("3")
-    expect(_kpi(page, "#cruceSection", "En la planilla de cuotas")).to_have_text("4")
-    expect(_kpi(page, "#cruceSection", "Coinciden (en ambos)")).to_have_text("3")
-    expect(_kpi(page, "#cruceSection", "En Koha, fuera de la planilla")).to_have_text("0")
+    expect(page.locator("#buscaGlobalBox")).to_be_hidden()          # en Socios, un solo buscador
+    padron = page.locator("#padron")
+    tab = lambda k: padron.locator(f'[data-pd="{k}"]')
+    expect(tab("activos").locator("b")).to_have_text("3")            # Diego es baja en Koha
+    expect(tab("deben_cuota").locator("b")).to_have_text("2")
+    filas = padron.locator(".pd-fila")
+    expect(filas).to_have_count(3)
+    expect(filas.filter(has_text="Pérez, Ana")).to_contain_text(f"debe {DEBE['100']}")
+    expect(filas.filter(has_text="López, Carla")).to_contain_text("sin email")
+    # El buscador de la pantalla filtra al escribir…
+    page.locator("#memberQuery").fill("gomez")
+    expect(filas).to_have_count(1)
+    expect(padron).to_contain_text("Escribirles (1 con email)")
+    # …y si no está entre los activos, ofrece buscar en todo Koha (incluye bajas).
+    page.locator("#memberQuery").fill("Díaz")
+    expect(filas).to_have_count(0)
+    padron.get_by_role("button", name="Buscar en todo Koha (incluye bajas)").click()
+    expect(page.locator("#tableWrap")).to_contain_text("Diego")
+    # Tocar un socio abre su ficha.
+    page.locator("#memberQuery").fill("")
+    filas.filter(has_text="Pérez, Ana").click()
+    expect(page.locator("#fichaView h2")).to_have_text("Ana Pérez")
 
-    # Los tres retiran libros; con deuda desde 1 mes, Ana y Carla deben.
-    celdas = {k: cruce.locator(f'.matrix .cell[data-k="{k}"] .n')
-              for k in ("aldia_ret", "aldia_no", "deuda_ret", "deuda_no")}
-    for k, n in {"aldia_ret": 1, "aldia_no": 0, "deuda_ret": 2, "deuda_no": 0}.items():
-        expect(celdas[k]).to_have_text(str(n))
 
-    cruce.locator('.matrix .cell[data-k="deuda_ret"]').click()
-    detalle = page.locator("#cruceDetail")
-    expect(detalle).to_contain_text("Retiran y deben cuota (2)")
-    ana = detalle.locator(".recip", has_text="(100)")
-    expect(ana).to_contain_text("Pérez, Ana")
-    expect(ana).to_contain_text(f"debe {DEBE['100']}")
-    carla = detalle.locator(".recip", has_text="(300)")
-    expect(carla).to_contain_text(f"debe {DEBE['300']}")
-    expect(carla.locator(".noemail")).to_have_text("sin email")
-
-    cruce.locator('.matrix .cell[data-k="aldia_no"]').click()
-    expect(detalle).to_contain_text("Nadie en este grupo.")
-
-    # Subiendo el umbral, quien debe menos meses pasa a "al día".
+def test_listas_para_actuar(bibliotecaria: Page):
+    page = bibliotecaria
+    ir_a(page, "members")
+    listas = page.locator("#cruceSection")
+    n = lambda k: listas.locator(f'[data-lista="{k}"] .la-n')
+    # Los tres sacan libros; con deuda desde 1 mes, Ana y Carla deben.
+    expect(n("aldia_no")).to_have_text("0")
+    expect(n("deuda_ret")).to_have_text("2")
+    expect(n("deuda_no")).to_have_text("0")
+    expect(n("retiran_sin_planilla")).to_have_text("0")
+    # "Ver la lista" la muestra en el padrón.
+    listas.locator('[data-ver-lista="deuda_ret"]').click()
+    padron = page.locator("#padron")
+    expect(padron.locator(".pd-lista")).to_contain_text("Sacan libros y deben cuota (2)")
+    expect(padron.locator(".pd-fila")).to_have_count(2)
+    padron.get_by_role("button", name="✕ Volver al padrón").click()
+    expect(padron.locator(".pd-fila")).to_have_count(3)
+    # Subiendo el umbral, quien debe menos meses deja de contar.
     umbral = max(DEBE["100"], DEBE["300"])
     if umbral in (2, 3, 6):
-        cruce.locator("#cruceUmbral").select_option(str(umbral))
-        con_deuda = sum(DEBE[c] >= umbral for c in ("100", "300"))
-        expect(celdas["deuda_ret"]).to_have_text(str(con_deuda))
-        expect(celdas["aldia_ret"]).to_have_text(str(3 - con_deuda))
-
-    expect(cruce.get_by_text("Retiran pero no están en la planilla (0)")).to_be_visible()
+        listas.locator("#cruceUmbral").select_option(str(umbral))
+        expect(n("deuda_ret")).to_have_text(str(sum(DEBE[c] >= umbral for c in ("100", "300"))))
 
 
-def test_cruce_agrega_deudores_a_mails(bibliotecaria: Page):
+def test_escribirles_a_los_que_sacan_y_deben(bibliotecaria: Page):
     page = bibliotecaria
     ir_a(page, "members")
-    page.locator("#cruceSection .pill", has_text="Ver todos con deuda").click()
-    lista = page.locator("#cruceDetail2")
-    expect(lista).to_contain_text("Todos con deuda de cuota (2)")
-    lista.locator(".pill", has_text="+ Agregar a Mails").click()
+    page.locator('#cruceSection [data-escribir="deuda_ret"]').click()
+    # Un mail "una vez" con ellos ya elegidos. Carla no tiene mail: solo entra Ana.
+    expect(page.locator("#pageTitle")).to_have_text("Mails")
+    expect(page.locator("#a_nombre")).to_have_value("Socios · Sacan libros y deben cuota")
+    expect(page.locator('#a_para [data-elegido="100"]')).to_be_visible()
+    expect(page.locator('#a_para [data-elegido="300"]')).to_have_count(0)
 
-    expect(page.locator("#pageTitle")).to_have_text("Envío de mails")
-    # Carla no tiene mail: solo entra Ana.
-    expect(page.locator("#panelMsg")).to_contain_text("Se agregaron 1 destinatario(s) con email")
-    expect(page.locator("#recipList")).to_contain_text("(100)")
-    expect(page.locator("#recipList")).not_to_contain_text("(300)")
-    expect(page.locator("#recipCount")).to_have_text("1")
+
+def test_lista_de_emails_mal_cargados(bibliotecaria: Page):
+    page = bibliotecaria
+    ir_a(page, "members")
+    lista = page.locator('#cruceSection [data-lista="email_mal"]')
+    expect(lista.locator(".la-n")).to_have_text("1")                      # Carla no tiene email
+    lista.locator("[data-ver-lista]").click()
+    padron = page.locator("#padron")
+    expect(padron.locator(".pd-lista")).to_contain_text("Email mal cargado o vacío (1)")
+    expect(padron.locator(".pd-fila")).to_contain_text("López, Carla")
+    expect(padron.locator(".pd-fila")).to_contain_text("sin email")
+    expect(padron.locator("#pdMail")).to_be_disabled()                     # no hay a quién escribirle
+
+
+def test_descargar_la_lista_que_se_ve(bibliotecaria: Page):
+    page = bibliotecaria
+    ir_a(page, "members")
+    page.locator('#padron [data-pd="deben_cuota"]').click()
+    with page.expect_download() as d:
+        page.locator("#pdCsv").click()
+    archivo = d.value
+    assert archivo.suggested_filename.startswith("socios - deben-cuota - ")
+    texto = open(archivo.path(), encoding="utf-8-sig", newline="").read()   # tal cual (CRLF, para Excel)
+    lineas = texto.strip().split("\r\n")
+    assert lineas[0] == "Apellido;Nombre;N° de socio;Email;Teléfono;Categoría;Libros;Vencidos;Debe (meses)"
+    assert len(lineas) == 3                                                # Ana y Carla
+    ana = next(l for l in lineas if l.startswith("Pérez;Ana"))
+    assert ";100;ana@example.org;11-1111-1111;" in ana

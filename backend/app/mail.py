@@ -98,6 +98,25 @@ def libros_table(items: list[dict], con_fecha: bool = True) -> str:
                       [[i.get("titulo") or "(sin título)", i.get("fecha") or ""] for i in items])
 
 
+_EMAIL_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$")
+
+
+def email_valido(valor: str | None) -> str | None:
+    """La primera dirección que sirva de lo cargado en Koha, o None.
+
+    En Koha hay de todo: "No tiene", dos direcciones en el mismo campo… Resend
+    rechaza esos envíos (422), así que acá se toma la primera válida o ninguna.
+    """
+    for parte in re.split(r"[\s,;/]+", (valor or "").strip()):
+        if _EMAIL_RE.match(parte):
+            return parte
+    return None
+
+
+def wrap_html(inner: str, track_url: str | None = None) -> str:
+    return _wrap_html(inner, track_url)
+
+
 def _wrap_html(inner: str, track_url: str | None = None) -> str:
     """Envuelve el cuerpo en la plantilla de marca (logo + cinta de colores + pie).
 
@@ -274,6 +293,12 @@ async def send_campaign(
             results.append({"email": r.get("email") or "(sin email)", "status": "skipped",
                             "detail": "socio sin email", "nombre": nombre, "idx": i})
             continue
+        valido = email_valido(to_addr)
+        if not valido:
+            results.append({"email": to_addr, "status": "skipped",
+                            "detail": f"email no válido: {to_addr}", "nombre": nombre, "idx": i})
+            continue
+        to_addr = valido
         tpl = r.get("body") or body_tpl
         prepared.append({
             "to": to_addr, "from": from_hdr, "reply_to": reply_to, "idx": i, "nombre": nombre,

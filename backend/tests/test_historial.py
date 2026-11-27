@@ -199,3 +199,18 @@ async def test_send_campaign_devuelve_resultados_en_orden_con_idx(monkeypatch):
     res = await mail.send_campaign("s", "b", recipients, dry_run=False)
     assert [r["idx"] for r in res["resultados"]] == [0, 1, 2]
     assert [r["status"] for r in res["resultados"]] == ["skipped", "sent", "skipped"]
+
+
+def test_de_socio_trae_los_envios_que_le_llegaron(store):
+    def envio(rid, titulo, carnets, **kw):
+        dests = [{"carnet": c, "email": f"{c}@x.com", "status": "sent"} for c in carnets]
+        historial.record(run_id=rid, origen="auto", titulo=titulo, subject_tpl="s", body_tpl="b",
+                         dests=dests, **kw)
+    envio("r1", "Libros y cuotas", ["0042", "7"])
+    envio("r2", "Prueba", ["42"], test_to="yo@x.com")               # las pruebas no cuentan
+    envio("r3", "Fin de año", ["7"])
+    items = historial.de_socio("42")
+    assert [i["titulo"] for i in items] == ["Libros y cuotas"]     # el carnet se compara sin ceros
+    assert items[0]["status"] == "sent" and items[0]["abrio"] is False
+    assert [i["titulo"] for i in historial.de_socio("7")] == ["Fin de año", "Libros y cuotas"]
+    assert historial.de_socio("") == []

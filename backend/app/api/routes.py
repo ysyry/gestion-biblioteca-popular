@@ -38,6 +38,8 @@ from .. import permisos
 from .. import pizarron
 from .. import registro
 from .. import solicitudes
+from .. import telemetria
+from .. import tendencias
 from .. import usuarios
 from ..config import settings
 
@@ -430,13 +432,15 @@ def _pizarron_error(exc: pizarron.ErrorPizarron) -> HTTPException:
 
 @router.get("/pizarron", tags=["pizarron"])
 async def pizarron_semana(semana: str | None = Query(None, description="Cualquier día de la semana (AAAA-MM-DD)"),
+                          visita: bool = Query(True, description="False: solo mirar (ej. el resumen de Hoy), sin dar las novedades por vistas"),
                           s: Sesion = Depends(requiere(permisos.PIZARRON))):
     """La semana del pizarrón: fijadas, notas generales, por día y tareas hechas."""
     try:
         d = pizarron.semana(semana, s.usuario, s.nombre)
     except pizarron.ErrorPizarron as exc:
         raise _pizarron_error(exc) from exc
-    pizarron.registrar_visita(s.usuario, s.nombre)
+    if visita:
+        pizarron.registrar_visita(s.usuario, s.nombre)
     return d
 
 
@@ -821,6 +825,50 @@ async def _stats_estrategia(repo: KohaRepository):
     }
 
 
+# ── Uso y errores (registro propio, sin datos de socios) ──────────────────────
+@router.post("/telemetria", tags=["telemetria"])
+async def telemetria_registrar(body: dict = Body(default={}), s: Sesion = Depends(get_session)):
+    """Lo que junta cada pantalla: pantallas abiertas, acciones, errores y lentitud."""
+    n = await asyncio.to_thread(telemetria.registrar, (body or {}).get("eventos") or [], s.usuario)
+    return {"ok": True, "tomados": n}
+
+
+@router.get("/telemetria/resumen", tags=["telemetria"])
+async def telemetria_resumen(dias: int = Query(7, ge=1, le=90),
+                             _: Sesion = Depends(requiere(permisos.USUARIOS_ADMIN))):
+    return await asyncio.to_thread(telemetria.resumen, dias)
+
+
+@router.post("/telemetria/errores/{firma}/resuelto", tags=["telemetria"])
+async def telemetria_resuelto(firma: str, _: Sesion = Depends(requiere(permisos.USUARIOS_ADMIN))):
+    if not await asyncio.to_thread(telemetria.resolver, firma):
+        raise HTTPException(status_code=404, detail="Ese error ya no está en el registro.")
+    return {"ok": True}
+
+
+@router.get("/stats/panorama", tags=["stats"])
+async def stats_panorama(periodo: str = Query("anio", pattern="^(anio|12m|siempre)$"), fresh: bool = Query(False),
+                         repo: KohaRepository = Depends(get_repository)):
+    """Panorama: cómo viene la biblioteca en el período, comparado con el anterior."""
+    clave = f"panorama_{periodo}"
+    if fresh:
+        cache.invalidate(clave)
+    return await cache.cached(clave, TTL_HEAVY, lambda: _stats_panorama(repo, periodo), swr=not fresh)
+
+
+async def _stats_panorama(repo: KohaRepository, periodo: str):
+    q, fallos = _consultor(repo, "panorama")
+    hoy = date.today()
+    v = tendencias.ventanas(periodo, hoy)
+    sql = tendencias.consultas(v, hoy)
+    claves = list(sql)
+    filas = dict(zip(claves, await asyncio.gather(*(q(sql[k]) for k in claves))))
+    _exigir(filas["prestamos"], filas["lectura"])     # sin esto, mostrar ceros sería mentir
+    out = tendencias.armar(periodo, v, filas, hoy)
+    out["avisos"] = fallos
+    return out
+
+
 # ── Socios ────────────────────────────────────────────────────────────────────
 @router.get("/members", tags=["members"])
 async def members_search(
@@ -835,6 +883,21 @@ async def members_search(
 async def member_loans(cardnumber: str, repo: KohaRepository = Depends(get_repository)):
     """Préstamos vigentes de un socio puntual."""
     return await repo.member_loans(cardnumber)
+
+
+@router.get("/socios/resumen", tags=["members"])
+async def socios_resumen(fresco: bool = Query(False), _: Sesion = Depends(requiere(permisos.KOHA))):
+    """Los socios activos (según la planilla), con libros, que deben cuota y que deben libros."""
+    try:
+        return await auto_mail.resumen_socios(fresco)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/members/{cardnumber}/mails", tags=["members"])
+async def member_mails(cardnumber: str, _: Sesion = Depends(requiere(permisos.MAILS))):
+    """Los últimos mails que se le mandaron a un socio (para su ficha)."""
+    return {"items": await asyncio.to_thread(historial.de_socio, cardnumber)}
 
 
 @router.get("/members/{cardnumber}/profile", tags=["members"])
@@ -1399,7 +1462,9 @@ async def auto_config_get(_: Sesion = Depends(requiere(permisos.MAILS))):
 @router.post("/auto/report", tags=["auto"])
 async def auto_report_add(body: dict = Body(...), _: Sesion = Depends(requiere(permisos.MAILS))):
     """Crea un reporte nuevo. body: {tipo: 'interno'|'socios', nombre}."""
-    return auto_mail.add_report((body or {}).get("tipo", "interno"), (body or {}).get("nombre", ""))
+    b = body or {}
+    return auto_mail.add_report(b.get("tipo", "interno"), b.get("nombre", ""),
+                                modo=b.get("modo", "repetido"), elegidos=b.get("elegidos"))
 
 
 @router.put("/auto/report/{rid}", tags=["auto"])
@@ -1415,13 +1480,29 @@ async def auto_report_delete(rid: str, _: Sesion = Depends(requiere(permisos.MAI
 
 
 @router.get("/auto/preview/{rid}", tags=["auto"])
-async def auto_preview(rid: str, _: Sesion = Depends(requiere(permisos.MAILS))):
-    """Vista previa de lo que se enviaría (sin enviar nada)."""
+async def auto_preview(rid: str, carnet: str | None = Query(None),
+                       _: Sesion = Depends(requiere(permisos.MAILS))):
+    """Vista previa de lo que se enviaría (sin enviar nada). Con `carnet`, la de ese socio."""
     rep = auto_mail.get_report(rid)
     if not rep:
         raise HTTPException(status_code=404, detail="Reporte desconocido.")
     try:
-        return await auto_mail.preview_report(rep)
+        return await auto_mail.preview_report(rep, carnet)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/auto/audiencia/{rid}", tags=["auto"])
+async def auto_audiencia(rid: str, fresco: bool = Query(False),
+                         _: Sesion = Depends(requiere(permisos.MAILS))):
+    """A quiénes les llega un envío a socios y por qué (socio por socio)."""
+    rep = auto_mail.get_report(rid)
+    if not rep:
+        raise HTTPException(status_code=404, detail="Reporte desconocido.")
+    if rep.get("tipo") != "socios":
+        raise HTTPException(status_code=400, detail="Este envío no es a socios.")
+    try:
+        return await auto_mail.audiencia(rep, fresco)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

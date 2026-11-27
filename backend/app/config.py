@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # SMTP_FROM/SMTP_USER cuando es distinto del remitente (ej: el remitente de Resend
     # no tiene casilla y las respuestas se perdían).
     mail_reply_to: str = ""
+    # A quién le llega el aviso diario de errores nuevos de la app ("Uso y errores").
+    # Vacío = no se manda.
+    errores_mail_a: str = ""
     smtp_use_tls: bool = True         # STARTTLS (puerto 587)
     # Seguridad: si está en True, NO envía de verdad (simula). Pasar a False para enviar.
     mail_dry_run: bool = True

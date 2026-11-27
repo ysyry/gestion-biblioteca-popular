@@ -95,31 +95,33 @@ def roles_que_asigna(rol: str) -> list[str]:
 # solo botón. Así el menú no crece a lo largo a medida que sumamos módulos.
 # `movil`: si va en la barra de abajo del celular (el resto queda en "Más").
 SECCIONES: list[dict] = [
-    {"id": "stats",      "titulo": "Inicio",      "permiso": KOHA,           "movil": True},
-    {"id": "pizarron",   "titulo": "Pizarrón",    "permiso": PIZARRON,       "movil": True},
-    # Lo que se hizo en la biblioteca, contado: la ven todos (sin datos sensibles).
-    {"id": "actualidad", "titulo": "Lo que anda pasando", "permiso": ACTUALIDAD, "movil": True},
-    {"id": "loans",      "titulo": "Préstamos",   "permiso": KOHA,           "movil": True},
-    # La ficha y las notas de los socios, juntas: una nota lleva a la ficha y viceversa.
+    # Hoy: lo del día. Un resumen con lo que hay que mirar, el pizarrón del equipo y
+    # lo que se hizo en la biblioteca (que ven todos, sin datos sensibles).
+    {"id": "hoy",        "titulo": "Resumen",     "permiso": KOHA,       "grupo": "Hoy", "movil": True},
+    {"id": "pizarron",   "titulo": "Pizarrón",    "permiso": PIZARRON,   "grupo": "Hoy", "movil": True},
+    {"id": "actualidad", "titulo": "Lo que anda pasando", "permiso": ACTUALIDAD, "grupo": "Hoy", "movil": True},
+    # Todo lo de un socio junto: buscarlo (y su ficha), las notas y la cuota.
     {"id": "members",    "titulo": "Buscar",      "permiso": KOHA, "grupo": "Socios", "movil": True},
-    {"id": "notas",      "titulo": "Notas",       "permiso": KOHA, "grupo": "Socios", "movil": True},
-    {"id": "cuotas",     "titulo": "Cuotas",      "permiso": KOHA,           "movil": False},
+    # Las notas sin resolver aparecen como tarea en Hoy (y se resuelven en la ficha del
+    # socio); la lista completa se abre desde ahí: no hace falta otra entrada en el menú.
+    {"id": "cuotas",     "titulo": "Cuotas",      "permiso": KOHA, "grupo": "Socios", "movil": False},
+    {"id": "loans",      "titulo": "Préstamos",   "permiso": KOHA,           "movil": True},
     # El calendario y las solicitudes van juntos: se usan de a pares.
     {"id": "agenda",      "titulo": "Calendario",  "permiso": CALENDARIO_VER,   "grupo": "Agenda", "movil": True},
     {"id": "solicitudes", "titulo": "Solicitudes", "permiso": SOLICITUDES_CREAR, "grupo": "Agenda", "movil": True},
     {"id": "registro",    "titulo": "Actividades", "permiso": REGISTROS,          "grupo": "Agenda", "movil": False},
     # Lo mismo, visto por una subcomisión: solo lo suyo y sin tocar nada.
     {"id": "mias",        "titulo": "Nuestras actividades", "permiso": REGISTROS_PROPIOS, "grupo": "Agenda", "movil": True},
-
     # Todo lo que sale de la biblioteca hacia afuera, junto.
-    {"id": "mails",      "titulo": "Escribir",    "permiso": MAILS, "grupo": "Envíos", "movil": False},
-    {"id": "auto",       "titulo": "Automáticos", "permiso": MAILS, "grupo": "Envíos", "movil": False},
+    # Un solo lugar para todos los mails: se mandan una vez o salen solos ("Escribir"
+    # quedó adentro: en "Para" se eligen socios uno por uno).
+    {"id": "auto",       "titulo": "Mails",       "permiso": MAILS, "grupo": "Envíos", "movil": False},
     {"id": "envios",     "titulo": "Historial",   "permiso": MAILS, "grupo": "Envíos", "movil": False},
-
-    # Los tableros de análisis, juntos.
-    {"id": "estrategia", "titulo": "Estrategia",  "permiso": KOHA,  "grupo": "Reportes", "movil": False},
-
-    {"id": "usuarios",   "titulo": "Usuarios",    "permiso": USUARIOS_ADMIN, "movil": False},
+    # Panorama: cómo viene la biblioteca en el tiempo (lo del día está en Hoy).
+    {"id": "stats",      "titulo": "Panorama",    "permiso": KOHA,           "movil": False},
+    # Ajustes: quién entra y cómo anda la app (solo quien administra).
+    {"id": "usuarios",   "titulo": "Usuarios",    "permiso": USUARIOS_ADMIN, "grupo": "Ajustes", "movil": False},
+    {"id": "uso",        "titulo": "Uso y errores", "permiso": USUARIOS_ADMIN, "grupo": "Ajustes", "movil": False},
 ]
 
 

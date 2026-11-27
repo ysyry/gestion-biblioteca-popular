@@ -25,6 +25,7 @@ SOCIO: list[dict] = [
         ("vencidos", "Los libros que el socio <b>ya tendría que haber devuelto</b>. Va la lista de títulos, <b>sin la fecha</b>.", "• Rayuela\n• Ficciones"),
         ("activos", "Los que <b>todavía tiene en préstamo</b> y aún no vencieron. Va el título y <b>cuándo vence</b> cada uno.", "• El Aleph (vence 15/10/2026)"),
         ("prestamos", "<b>Todos los préstamos</b> del socio: los vencidos y los activos juntos, en una sola lista.", "• Rayuela (vence 18/09/2026)\n• Ficciones (vence 20/09/2026)\n• El Aleph (vence 15/10/2026)"),
+        ("pronto", "Los libros que <b>vencen en los próximos días</b> (los que marca el grupo «Vence pronto» en Para; si no está, 3 días). Va el título y cuándo vence.", "• El Aleph (vence 03/12/2026)"),
         ("cantidad_vencidos", "Cuántos vencidos tiene (un número).", "2"),
         ("cantidad_activos", "Cuántos activos tiene (un número).", "1"),
         ("cantidad_prestamos", "Cuántos libros tiene en total (un número).", "3"),
@@ -71,10 +72,15 @@ def usadas(*textos: str | None) -> set[str]:
     return {m for t in textos if t for m in _ETIQUETA.findall(t)}
 
 
+# Cómo se llama cada etiqueta en la pantalla (en la carta se ve esto, no {{clave}}).
+TITULOS = {'nombre': 'Nombre', 'apellido': 'Apellido', 'carnet': 'N° de socio', 'email': 'Su email', 'vencidos': 'Libros vencidos', 'activos': 'Libros al día', 'prestamos': 'Todos sus libros', 'pronto': 'Libros que vencen pronto', 'cantidad_vencidos': 'Cuántos vencidos', 'cantidad_activos': 'Cuántos al día', 'cantidad_prestamos': 'Cuántos libros', 'meses_debe': 'Meses que debe', 'meses_impagos': 'Qué meses debe', 'ultimo_mes_pago': 'Último mes pago', 'fecha': 'Fecha de hoy', 'dias_antes': 'Días de aviso', 'total_vencidos': 'Total de vencidos', 'lista_vencidos': 'Lista de vencidos', 'total_activos': 'Total por vencer', 'lista_activos': 'Lista por vencer', 'total_socios_deben': 'Socios con vencidos', 'total_deudores_cuota': 'Total que deben cuota', 'lista_cuotas': 'Lista de deudores de cuota'}
+
+
 def catalogo() -> dict:
     """Para la pantalla: los chips y la ayuda de cada juego."""
     def armar(juego):
-        return [{"grupo": g["grupo"], "items": [{"etiqueta": k, "descripcion": d, "ejemplo": e}
+        return [{"grupo": g["grupo"], "items": [{"etiqueta": k, "titulo": TITULOS.get(k, k),
+                                                 "descripcion": d, "ejemplo": e}
                                                 for k, d, e in g["items"]]}
                 for g in juego]
     return {"socio": armar(SOCIO), "interno": armar(INTERNO)}

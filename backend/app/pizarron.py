@@ -37,7 +37,9 @@ CLAVE_VISTO = "pizarron_visto"
 
 AVISO, TAREA, RECORDATORIO = "aviso", "tarea", "recordatorio"
 TIPOS = {AVISO: "Aviso", TAREA: "Tarea", RECORDATORIO: "Recordatorio"}
-COLORES = ("amarillo", "rosa", "verde", "celeste", "lila")
+COLORES = ("amarillo", "rosa", "verde", "celeste", "lila")   # los que se aceptan (las notas viejas)
+# Los que se ofrecen al escribir: sin verde (la app usa solo los colores de la biblioteca).
+COLORES_OFRECIDOS = ("amarillo", "rosa", "celeste", "lila")
 
 MAX_TEXTO = 2000
 MAX_RESPUESTA = 500
@@ -301,7 +303,7 @@ def semana(fecha_ref, usuario: str, nombre: str = "") -> dict:
         "dias": [{"fecha": d, "items": sorted(por_dia[d], key=orden)} for d in sorted(por_dia)],
         "hechas": sorted(hechas, key=lambda x: x["hecha"]["cuando"]),
         "tipos": TIPOS,
-        "colores": COLORES,
+        "colores": COLORES_OFRECIDOS,
         "personas": personas(),
     }
 

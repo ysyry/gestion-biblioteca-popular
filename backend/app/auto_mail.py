@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date
+from datetime import date, datetime, timezone
 
+from . import cache
 from . import cuotas
 from . import etiquetas
 from . import historial
@@ -76,7 +77,7 @@ def load_config() -> dict:
                 old = data.get(mapa.get(rep["id"], ""), {})
                 rep.update({k: v for k, v in old.items() if k in rep})
             existing = True
-    cfg = {"reports": reports, "_last_run": data.get("_last_run") or {}}
+    cfg = {"reports": reports, "_last_run": data.get("_last_run") or {}, "_ultimo": data.get("_ultimo") or {}}
 
     # Migraciones de datos guardados (idempotentes, se corren una sola vez por versión).
     ver = data.get("_ver", 0)
@@ -166,10 +167,19 @@ def get_report(rid: str) -> dict | None:
     return next((r for r in load_config()["reports"] if r["id"] == rid), None)
 
 
-def add_report(tipo: str, nombre: str) -> dict:
+def add_report(tipo: str, nombre: str, modo: str = "repetido", elegidos: list | None = None) -> dict:
+    """Un envío nuevo. `modo`: "una_vez" (se manda a mano) o "repetido" (sale solo cada
+    tanto; arranca en pausa hasta que alguien lo active). A socios arranca sin grupos en
+    "Para" (salvo los `elegidos`): así nadie lo manda sin querer a quien no era."""
     cfg = load_config()
     base = next(r for r in _default_reports() if r["tipo"] == (tipo if tipo in ("interno", "socios") else "interno"))
-    rep = {**base, "id": _new_id(cfg["reports"]), "nombre": nombre or base["nombre"], "enabled": False}
+    rep = {**base, "id": _new_id(cfg["reports"]), "nombre": nombre or base["nombre"], "enabled": False,
+           "modo": "una_vez" if modo == "una_vez" else "repetido"}
+    if rep["tipo"] == "socios":
+        rep.update({"para_todos": False, "incluir_por_vencer": False, "incluir_vencidos": False,
+                    "incluir_cuotas": False, "elegidos": [str(x) for x in (elegidos or []) if str(x).strip()],
+                    "subject": "", "body": "Hola {{nombre}},\n\n",
+                    "footer": "¡Gracias!\nBiblioteca Popular Osvaldo Bayer."})
     cfg["reports"].append(rep)
     _save(cfg)
     return rep
@@ -188,6 +198,7 @@ def delete_report(rid: str) -> dict:
     cfg = load_config()
     cfg["reports"] = [r for r in cfg["reports"] if r["id"] != rid]
     cfg["_last_run"].pop(rid, None)
+    cfg.setdefault("_ultimo", {}).pop(rid, None)
     _save(cfg)
     return cfg
 
@@ -198,6 +209,15 @@ def _new_id(reports: list[dict]) -> str:
     while f"r{n}" in ids:
         n += 1
     return f"r{n}"
+
+
+def _marcar_envio(rid: str | None) -> None:
+    """Cuándo salió de verdad por última vez (a mano o solo): lo muestra la lista."""
+    if not rid:
+        return
+    cfg = load_config()
+    cfg.setdefault("_ultimo", {})[rid] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _save(cfg)
 
 
 def _mark_run(rid: str, when: str) -> None:
@@ -242,6 +262,7 @@ async def _members_map() -> dict:
         rows = await client.run_sql(
             "SELECT cardnumber, surname, firstname, "
             "COALESCE(NULLIF(TRIM(email),''), NULLIF(TRIM(emailpro),''), NULLIF(TRIM(B_email),'')) AS email, "
+            "COALESCE(NULLIF(TRIM(phone),''), NULLIF(TRIM(mobile),'')) AS telefono, "
             "categorycode FROM borrowers")
     finally:
         await client.aclose()
@@ -384,105 +405,260 @@ async def run_interno(rep: dict, test_to: str | None = None, run_id: str = "",
 
 
 # ── Reporte A SOCIOS (uno por socio) ────────────────────────────────────────
-async def _socios_recipients(rep: dict) -> dict:
-    dias_antes = int(rep.get("dias_antes", 3))
-    umbral_atraso = int(rep.get("umbral_atraso", 1))
-    inc_v = bool(rep.get("incluir_vencidos"))
-    inc_p = bool(rep.get("incluir_por_vencer"))
-    inc_c = bool(rep.get("incluir_cuotas"))
-    umbral_cuota = int(rep.get("umbral_cuota", 1))
-    excluidos = {_norm(x) for x in (rep.get("excluidos") or [])}
+# A quién le llega se decide con los grupos de "Para" (y nada más: lo que se escriba
+# en el mensaje no cambia la lista):
+#   · para_todos          → todos los socios que no están de baja.
+#   · incluir_por_vencer  → "Libros al día": tienen algún libro prestado que todavía no venció.
+#   · incluir_vencidos    → "Libros vencidos": algún libro con `umbral_atraso` días de atraso o más.
+#   · incluir_cuotas      → "Deben cuota": `umbral_cuota` meses o más (becados no cuentan).
+#   · elegidos            → socios elegidos a mano, uno por uno (lo que antes era "Escribir").
+# Un mismo socio puede entrar por varios motivos: recibe un solo mail.
+#   · incluir_pronto      → "Vence pronto": algún libro vence en los próximos `dias_pronto` días.
+GRUPOS = ("todos", "al_dia", "pronto", "vencidos", "cuota", "elegido")
 
+
+def _umbral(rep: dict, campo: str) -> int:
+    try:
+        return max(int(rep.get(campo, 1) or 1), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _necesita_cuota(rep: dict) -> bool:
+    """La planilla hace falta si la deuda decide a quién se manda o si el mensaje la nombra."""
+    usa = etiquetas.usadas(rep.get("subject"), rep.get("body"), rep.get("footer")) & etiquetas.CUOTA_SOCIO
+    return bool(rep.get("incluir_cuotas") or usa)
+
+
+async def _datos_socios(leer_cuota: bool, estricto: bool = True) -> dict:
+    """Préstamos, socios de Koha y (si hace falta) la planilla de cuotas.
+
+    `estricto`: si la planilla falla, corta (lo que pide un envío que la usa). Si no,
+    sigue sin ella y lo avisa con `cuota_ok` (lo que pide la pantalla)."""
     rows = await _all_loans()
-    by: dict[str, dict] = {}
+    by: dict[str, list] = {}
+    info: dict[str, dict] = {}
     for r in rows:
         c = r.get("cardnumber")
         if not c:
             continue
-        by.setdefault(_norm(c), {"info": r, "loans": []})["loans"].append(r)
+        k = _norm(c)
+        by.setdefault(k, []).append(r)
+        info.setdefault(k, r)
+    cm, cuota_ok = {}, False
+    if leer_cuota:
+        try:
+            cm, cuota_ok = await _cuota_map(), True
+        except Exception as exc:  # noqa: BLE001
+            if estricto:
+                raise
+            logger.warning("Planilla de cuotas no disponible: %s", exc)
+    members = await _members_map()
+    return {"by": by, "info": info, "cm": cm, "members": members,
+            "cuota_ok": cuota_ok and cuotas.configured()}
 
-    # La planilla se lee si la cuota decide a quién se le manda, o si el mensaje usa una
-    # etiqueta de cuota: sin esto, {{meses_debe}} salía 0 en los reportes sin la casilla.
-    usa_cuota = bool(etiquetas.usadas(rep.get("subject"), rep.get("body"), rep.get("footer"))
-                     & etiquetas.CUOTA_SOCIO)
-    cm = await _cuota_map() if (inc_c or usa_cuota) else {}
-    members = await _members_map()                 # siempre: para filtrar bajas
-    bajas = {c for c in members if _cat(members, c) in BAJA_CATS}
 
-    carnets = set()
-    for c, g in by.items():
-        venc = [l for l in g["loans"] if (_dias(l) or 0) >= umbral_atraso and (_dias(l) or 0) > 0]
-        porv = [l for l in g["loans"] if _dias(l) is not None and -dias_antes <= _dias(l) <= 0]
-        if (inc_v and venc) or (inc_p and porv):
-            carnets.add(c)
-    if inc_c:
-        for c, s in cm.items():
-            if (s.get("debe", 0) or 0) >= umbral_cuota and _cat(members, c) not in NO_CUOTA_CATS:
-                carnets.add(c)
-
-    recipients = []
-    for c in carnets:
-        if c in excluidos or c in bajas:           # no escribir a socios de baja
+def _clasificar(rep: dict, d: dict) -> list[dict]:
+    """Cada socio posible (sin bajas) con sus libros, su deuda y por qué recibe este envío."""
+    by, info, cm, members = d["by"], d["info"], d["cm"], d["members"]
+    todos = bool(rep.get("para_todos"))
+    inc_p, inc_v, inc_c = (bool(rep.get("incluir_por_vencer")), bool(rep.get("incluir_vencidos")),
+                           bool(rep.get("incluir_cuotas")))
+    ua, uc = _umbral(rep, "umbral_atraso"), _umbral(rep, "umbral_cuota")
+    inc_pr = bool(rep.get("incluir_pronto"))
+    dp = _umbral({"dias_pronto": rep.get("dias_pronto") or 3}, "dias_pronto")   # por defecto, 3 días
+    excluidos = {_norm(x) for x in (rep.get("excluidos") or [])}
+    elegidos = {_norm(x) for x in (rep.get("elegidos") or []) if str(x or "").strip()}
+    claves = (set(members) | set(by) | {c for c, s in cm.items() if (s.get("debe", 0) or 0) > 0}
+              | (elegidos & set(members)))
+    filas = []
+    for c in claves:
+        cat = _cat(members, c)
+        if cat in BAJA_CATS:                       # no escribir a socios de baja
             continue
-        g = by.get(c, {"info": {}, "loans": []})
-        info = g["info"]
-        m = members.get(c, {})
-        nombre = info.get("firstname") or m.get("firstname") or ""
-        apellido = info.get("surname") or m.get("surname") or ""
-        email = info.get("email") or m.get("email") or None
-        carnet = info.get("cardnumber") or (cm.get(c, {}).get("matricula")) or c
-        venc = [l for l in g["loans"] if (_dias(l) or 0) >= umbral_atraso and (_dias(l) or 0) > 0]
-        porv = [l for l in g["loans"] if _dias(l) is not None and -dias_antes <= _dias(l) <= 0]
+        loans = by.get(c, [])
+        venc = [l for l in loans if (_dias(l) or 0) > 0]
+        aldia = [l for l in loans if (_dias(l) or 0) <= 0]
+        pronto = [l for l in aldia if _dias(l) is not None and -dp <= _dias(l) <= 0]
+        atraso = max((_dias(l) or 0 for l in venc), default=0)
         s = cm.get(c, {})
-        todos = g["loans"]      # todo lo que tiene prestado: vencidos + activos
-        # A los VENCIDOS no se les pone fecha: al socio se le nombra el libro, no cuándo se le pasó.
-        lista_venc = "\n".join(f"• {_titulo(l)}" for l in venc) or "ninguno"
-        lista_act = "\n".join(f"• {_titulo(l)} (vence {_d(l.get('date_due'))})" for l in porv) or "ninguno"
-        lista_todos = "\n".join(f"• {_titulo(l)} (vence {_d(l.get('date_due'))})" for l in todos) or "ninguno"
-        tabla_act = mail.libros_table([{"titulo": _titulo(l), "fecha": _d(l.get("date_due"))} for l in porv])
-        recipients.append({
-            "email": email,
-            "vars": {
-                "nombre": nombre, "apellido": apellido, "carnet": carnet, "email": email or "",
-                "vencidos": lista_venc,
-                "activos": lista_act,
-                "prestamos": lista_todos,
-                "cantidad_vencidos": str(len(venc)),
-                "cantidad_activos": str(len(porv)),
-                "cantidad_prestamos": str(len(todos)),
-                # Alias del nombre viejo: las plantillas que aún digan {{por_vencer}} siguen andando.
-                "por_vencer": lista_act, "cantidad_por_vencer": str(len(porv)),
-                **etiquetas.cuota_socio(s),
-            },
-            "html": {
-                "vencidos": mail.libros_table([{"titulo": _titulo(l)} for l in venc], con_fecha=False),
-                "activos": tabla_act, "por_vencer": tabla_act,
-                "prestamos": mail.libros_table([{"titulo": _titulo(l), "fecha": _d(l.get("date_due"))} for l in todos]),
-            },
-            "subject": None, "body": None,
-            "_carnet": carnet, "_vencidos": len(venc), "_porvencer": len(porv), "_debe": s.get("debe", 0),
+        debe = 0 if cat in NO_CUOTA_CATS else int(s.get("debe", 0) or 0)
+        grupos = {"todos": c in members, "al_dia": bool(aldia), "pronto": bool(pronto),
+                  "vencidos": bool(venc) and atraso >= ua, "cuota": debe >= uc, "elegido": c in elegidos}
+        activos = {"todos": todos, "al_dia": inc_p, "pronto": inc_pr, "vencidos": inc_v, "cuota": inc_c, "elegido": True}
+        motivos = [g for g in GRUPOS if activos[g] and grupos[g]]
+        i, m = info.get(c, {}), members.get(c, {})
+        filas.append({
+            "c": c, "carnet": i.get("cardnumber") or m.get("cardnumber") or s.get("matricula") or c,
+            "nombre": i.get("firstname") or m.get("firstname") or s.get("nombre") or "",
+            "apellido": i.get("surname") or m.get("surname") or s.get("apellido") or "",
+            "email": mail.email_valido(i.get("email") or m.get("email")),
+            "email_cargado": (i.get("email") or m.get("email") or "").strip(),
+            "loans": loans, "venc": venc, "aldia": aldia, "pronto": pronto, "atraso": atraso, "debe": debe, "s": s,
+            "grupos": grupos, "motivos": motivos, "excluido": c in excluidos,
         })
-    recipients.sort(key=lambda r: (r["vars"]["apellido"], r["vars"]["nombre"]))
+    filas.sort(key=lambda f: (f["apellido"].lower(), f["nombre"].lower(), f["c"]))
+    return filas
+
+
+def _recipient(f: dict) -> dict:
+    """Lo que se le manda a un socio: sus datos y sus libros, como texto y como tabla."""
+    venc, aldia, todos = f["venc"], f["aldia"], f["loans"]
+    # A los VENCIDOS no se les pone fecha: al socio se le nombra el libro, no cuándo se le pasó.
+    lista_venc = "\n".join(f"• {_titulo(l)}" for l in venc) or "ninguno"
+    lista_act = "\n".join(f"• {_titulo(l)} (vence {_d(l.get('date_due'))})" for l in aldia) or "ninguno"
+    lista_todos = "\n".join(f"• {_titulo(l)} (vence {_d(l.get('date_due'))})" for l in todos) or "ninguno"
+    tabla_act = mail.libros_table([{"titulo": _titulo(l), "fecha": _d(l.get("date_due"))} for l in aldia])
+    pronto = f.get("pronto") or []
+    lista_pronto = "\n".join(f"• {_titulo(l)} (vence {_d(l.get('date_due'))})" for l in pronto) or "ninguno"
+    return {
+        "email": f["email"],
+        "vars": {
+            "nombre": f["nombre"], "apellido": f["apellido"], "carnet": f["carnet"], "email": f["email"] or "",
+            "vencidos": lista_venc, "activos": lista_act, "prestamos": lista_todos, "pronto": lista_pronto,
+            "cantidad_vencidos": str(len(venc)), "cantidad_activos": str(len(aldia)),
+            "cantidad_prestamos": str(len(todos)),
+            # Alias del nombre viejo: las plantillas que aún digan {{por_vencer}} siguen andando.
+            "por_vencer": lista_act, "cantidad_por_vencer": str(len(aldia)),
+            **etiquetas.cuota_socio(f["s"] or None),
+        },
+        "html": {
+            "vencidos": mail.libros_table([{"titulo": _titulo(l)} for l in venc], con_fecha=False),
+            "activos": tabla_act, "por_vencer": tabla_act,
+            "prestamos": mail.libros_table([{"titulo": _titulo(l), "fecha": _d(l.get("date_due"))} for l in todos]),
+            "pronto": mail.libros_table([{"titulo": _titulo(l), "fecha": _d(l.get("date_due"))} for l in pronto]),
+        },
+        "subject": None, "body": None,
+        "_carnet": f["carnet"], "_vencidos": len(venc), "_porvencer": len(aldia), "_debe": f["debe"],
+        "_motivos": f["motivos"],
+    }
+
+
+def _personalizar(rep: dict, r: dict) -> dict:
+    """Si para ese socio se escribió un mensaje propio, va ese (asunto y/o texto)."""
+    pers = {_norm(k): v for k, v in (rep.get("personalizados") or {}).items() if isinstance(v, dict)}
+    o = pers.get(_norm(r["_carnet"]))
+    if o:
+        r["subject"] = (o.get("subject") or "").strip() or None
+        r["body"] = (o.get("body") or "").strip() or None
+    return r
+
+
+async def _socios_recipients(rep: dict) -> dict:
+    filas = _clasificar(rep, await _datos_socios(_necesita_cuota(rep)))
+    recipients = [_personalizar(rep, _recipient(f)) for f in filas if f["motivos"] and not f["excluido"]]
     con_email = sum(1 for r in recipients if r["email"])
     return {"recipients": recipients, "con_email": con_email, "sin_email": len(recipients) - con_email}
+
+
+async def _datos_cacheados(rep: dict, fresco: bool) -> dict:
+    """Para la pantalla (no para enviar): un minuto de caché, así tocar los grupos es ágil."""
+    if fresco:
+        cache.invalidate("auto_socios_datos")
+    return await cache.cached("auto_socios_datos", 60, lambda: _datos_socios(True, estricto=False))
+
+
+def _es_baja(c: str, members: dict, cm: dict) -> bool:
+    """De baja en Koha (categoría B) o marcado como baja en la planilla de cuotas."""
+    return _cat(members, c) in BAJA_CATS or "baja" in (cm.get(c, {}).get("categoria") or "").lower()
+
+
+async def resumen_socios(fresco: bool = False) -> dict:
+    """Los socios en cuatro grupos, para la pantalla Hoy:
+      · activos      → están en la planilla de cuotas del año y no son baja.
+      · con_libros   → tienen algún libro prestado.
+      · deben_cuota  → deben 1 mes o más según la planilla (becados no cuentan).
+      · deben_libros → tienen algún libro vencido.
+    """
+    d = await _datos_cacheados({}, fresco)
+    by, info, cm, members = d["by"], d["info"], d["cm"], d["members"]
+
+    def fila(c: str) -> dict:
+        m, i, s = members.get(c, {}), info.get(c, {}), cm.get(c, {})
+        loans = by.get(c, [])
+        venc = [l for l in loans if (_dias(l) or 0) > 0]
+        debe = 0 if _cat(members, c) in NO_CUOTA_CATS else int(s.get("debe", 0) or 0)
+        return {
+            "carnet": i.get("cardnumber") or m.get("cardnumber") or s.get("matricula") or c,
+            "apellido": i.get("surname") or m.get("surname") or s.get("apellido") or "",
+            "nombre": i.get("firstname") or m.get("firstname") or s.get("nombre") or "",
+            "email": mail.email_valido(i.get("email") or m.get("email")) or "",
+            "email_cargado": (i.get("email") or m.get("email") or "").strip(),
+            "telefono": m.get("telefono") or m.get("phone") or i.get("phone") or "",
+            "categoria": s.get("categoria") or "", "en_planilla": bool(s),
+            "libros": len(loans), "vencidos": len(venc),
+            "atraso": max((_dias(l) or 0 for l in venc), default=0), "debe": debe,
+        }
+
+    vivos = lambda cs: [c for c in cs if not _es_baja(c, members, cm)]
+    filas = {c: fila(c) for c in set(vivos(cm)) | set(vivos(by))}
+    orden = lambda cs: sorted(cs, key=lambda c: (filas[c]["apellido"].lower(), filas[c]["nombre"].lower(), c))
+    grupos = {
+        "activos": orden(vivos(cm)),
+        "con_libros": orden(vivos(by)),
+        "deben_cuota": orden([c for c in vivos(cm) if filas[c]["debe"] >= 1]),
+        "deben_libros": orden([c for c in vivos(by) if filas[c]["vencidos"]]),
+        # Activos o con libros, sin un email que sirva: no les llega ningún mail.
+        "email_mal": orden([c for c in filas if not filas[c]["email"]]),
+    }
+    return {"grupos": grupos, "socios": filas, "cuota_disponible": d["cuota_ok"]}
+
+
+async def audiencia(rep: dict, fresco: bool = False) -> dict:
+    """A quiénes les llega este envío y por qué, socio por socio (lo que muestra el panel
+    "¿Quiénes lo reciben?"). Usa la misma clasificación que el envío de verdad."""
+    d = await _datos_cacheados(rep, fresco)
+    filas = _clasificar(rep, d)
+    pers = {_norm(k) for k, v in (rep.get("personalizados") or {}).items() if v}
+    socios = [{
+        "carnet": f["carnet"], "nombre": f["nombre"], "apellido": f["apellido"],
+        "email": f["email"] or "", "email_cargado": f["email_cargado"],
+        "al_dia": len(f["aldia"]), "vencidos": len(f["venc"]), "atraso": f["atraso"], "debe": f["debe"],
+        "pronto": len(f["pronto"]),
+        "pronto_vence": min((str(l.get("date_due") or "")[:10] for l in f["pronto"]), default=""),
+        "grupos": f["grupos"], "motivos": f["motivos"], "excluido": f["excluido"],
+        "personalizado": f["c"] in pers,
+        "recibe": bool(f["motivos"]) and not f["excluido"] and bool(f["email"]),
+    } for f in filas]
+    con_email = [x for x in socios if x["email"]]
+    return {
+        "socios": socios,
+        "con_email": len(con_email),
+        "recibe": sum(1 for x in socios if x["recibe"]),
+        "sin_email": sum(1 for x in socios if x["motivos"] and not x["excluido"] and not x["email"]),
+        "excluidos": sum(1 for x in socios if x["motivos"] and x["excluido"]),
+        # Cuántos socios CON email hay en cada grupo (aunque el grupo no esté elegido).
+        "grupos": {g: sum(1 for x in con_email if x["grupos"][g]) for g in GRUPOS},
+        "cuota_disponible": d["cuota_ok"],
+    }
 
 
 def _body_tpl(rep: dict) -> str:
     return rep["body"] + (("\n\n" + rep["footer"]) if rep.get("footer") else "")
 
 
-async def build_socios(rep: dict) -> dict:
-    data = await _socios_recipients(rep)
-    recs = data["recipients"]
+async def build_socios(rep: dict, carnet: str | None = None) -> dict:
+    """Vista previa. Con `carnet`, la muestra es la de ese socio (aunque hoy no le toque)."""
+    filas = _clasificar(rep, await _datos_socios(_necesita_cuota(rep)))
+    recs = [_personalizar(rep, _recipient(f)) for f in filas if f["motivos"] and not f["excluido"]]
+    elegido = None
+    if carnet:
+        f = next((f for f in filas if f["c"] == _norm(carnet)), None)
+        elegido = _personalizar(rep, _recipient(f)) if f else None
+    r0 = elegido or (recs[0] if recs else None)
     sample = None
-    if recs:
-        r0 = recs[0]
-        sample = {"subject": mail.render(rep["subject"], r0["vars"]),
-                  "body": mail.render(_body_tpl(rep), r0["vars"]), "email": r0["email"]}
+    if r0:
+        tpl = r0["body"] or _body_tpl(rep)
+        sample = {"subject": mail.render(r0["subject"] or rep["subject"], r0["vars"]),
+                  "body": mail.render(tpl, r0["vars"]), "email": r0["email"],
+                  "nombre": r0["vars"]["nombre"], "apellido": r0["vars"]["apellido"],
+                  "carnet": r0["_carnet"], "motivos": r0["_motivos"], "personalizado": bool(r0["body"] or r0["subject"]),
+                  "html": mail.wrap_html(mail.render_html(tpl, r0["vars"], r0["html"]))}
+    con_email = sum(1 for r in recs if r["email"])
     destinatarios = [{"carnet": r["_carnet"], "nombre": r["vars"]["nombre"], "apellido": r["vars"]["apellido"],
                       "email": r["email"] or "", "vencidos": r["_vencidos"], "por_vencer": r["_porvencer"],
-                      "debe": r["_debe"]} for r in recs]
-    return {"total": len(recs), "con_email": data["con_email"], "sin_email": data["sin_email"],
+                      "debe": r["_debe"], "motivos": r["_motivos"]} for r in recs]
+    return {"total": len(recs), "con_email": con_email, "sin_email": len(recs) - con_email,
             "sample": sample, "destinatarios": destinatarios}
 
 
@@ -507,8 +683,12 @@ async def run_socios(rep: dict, test_to: str | None = None, run_id: str = "",
 
 
 # ── Dispatch ────────────────────────────────────────────────────────────────
-async def preview_report(rep: dict) -> dict:
-    return await (build_interno(rep) if rep["tipo"] == "interno" else build_socios(rep))
+async def preview_report(rep: dict, carnet: str | None = None) -> dict:
+    if rep["tipo"] == "interno":
+        d = await build_interno(rep)
+        d["html_mail"] = mail.wrap_html(mail.render_html(d["body_tpl"], d["vars"], d["html"]))
+        return d
+    return await build_socios(rep, carnet)
 
 
 async def run_report(rep: dict, test_to: str | None = None, trigger: str = "manual",
@@ -532,6 +712,8 @@ async def run_report(rep: dict, test_to: str | None = None, trigger: str = "manu
                          dests=[], ok=False, error=str(exc))
         raise
     h = out.pop("_hist")
+    if not test_to and not dry:
+        _marcar_envio(rep.get("id"))
     historial.record(**comun, subject_tpl=h["subject_tpl"], body_tpl=h["body_tpl"],
                      dests=historial.destinatarios(h["recipients"], out["result"].get("resultados", [])),
                      seguimiento=h["seguimiento"])
@@ -544,7 +726,7 @@ async def tick() -> None:
     cfg = load_config()
     today = date.today()
     for rep in cfg["reports"]:
-        if not rep.get("enabled"):
+        if not rep.get("enabled") or rep.get("modo") == "una_vez":
             continue
         last = cfg["_last_run"].get(rep["id"])
         if last:

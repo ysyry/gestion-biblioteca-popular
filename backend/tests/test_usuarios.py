@@ -206,7 +206,7 @@ def test_secciones_por_rol():
     ids = lambda rol: [s["id"] for s in permisos.secciones_de(rol)]
     assert ids("subcomision") == ["actualidad", "agenda", "solicitudes", "mias"]
     assert "usuarios" in ids("bibliotecaria")
-    assert "mails" in ids("comision")
+    assert "auto" in ids("comision")
     assert "cuotas" not in ids("subcomision")
 
 
@@ -224,19 +224,29 @@ def test_menu_agrupa_envios():
     menu = permisos.menu_de("bibliotecaria")
     envios = next(e for e in menu if e.get("titulo") == "Envíos")
     assert envios["tipo"] == "grupo"
-    assert [i["id"] for i in envios["items"]] == ["mails", "auto", "envios"]
+    assert [i["id"] for i in envios["items"]] == ["auto", "envios"]   # "Escribir" quedó dentro de Mails
 
 
 def test_menu_deja_sueltas_las_que_no_tienen_grupo():
     menu = permisos.menu_de("bibliotecaria")
     sueltas = [e["id"] for e in menu if e["tipo"] == "seccion"]
-    assert sueltas == ["stats", "pizarron", "actualidad", "loans", "cuotas", "usuarios"]
+    assert sueltas == ["loans", "stats"]   # Préstamos y Panorama: sin submenú
+
+
+def test_menu_tiene_seis_lugares_mas_ajustes():
+    """Rediseño: Hoy, Socios, Préstamos, Agenda, Envíos y Panorama (y Usuarios abajo)."""
+    menu = permisos.menu_de("bibliotecaria")
+    assert [e["titulo"] for e in menu] == ["Hoy", "Socios", "Préstamos", "Agenda", "Envíos", "Panorama", "Ajustes"]
+    ajustes = menu[-1]
+    assert [i["id"] for i in ajustes["items"]] == ["usuarios", "uso"]
+    hoy = menu[0]
+    assert [i["id"] for i in hoy["items"]] == ["hoy", "pizarron", "actualidad"]
 
 
 def test_menu_agrupa_socios_y_notas():
     menu = permisos.menu_de("comision")
     socios = next(e for e in menu if e.get("titulo") == "Socios")
-    assert [i["id"] for i in socios["items"]] == ["members", "notas"]
+    assert [i["id"] for i in socios["items"]] == ["members", "cuotas"]   # las notas, desde Hoy
 
 
 def test_menu_no_pierde_ninguna_seccion():
@@ -251,7 +261,8 @@ def test_menu_no_pierde_ninguna_seccion():
 def test_menu_de_subcomision_no_tiene_grupos_vacios():
     """Si el rol no ve nada de un grupo, el grupo no aparece."""
     menu = permisos.menu_de("subcomision")
-    assert [e["titulo"] for e in menu] == ["Lo que anda pasando", "Agenda"]   # ni Envíos, ni Reportes, ni Usuarios
+    assert [e["titulo"] for e in menu] == ["Hoy", "Agenda"]   # ni Envíos, ni Panorama, ni Usuarios
+    assert [i["id"] for i in menu[0]["items"]] == ["actualidad"]
     assert [i["id"] for i in menu[1]["items"]] == ["agenda", "solicitudes", "mias"]
 
 

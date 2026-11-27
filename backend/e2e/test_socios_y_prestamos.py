@@ -8,6 +8,8 @@ de verdad: si no, buscar "kindle" traería todas y la prueba no probaría nada.
 """
 from __future__ import annotations
 
+import datetime
+
 import re
 
 import pytest
@@ -61,8 +63,17 @@ def _columna(page: Page, n: int):
     return page.locator(f"#tableWrap tbody tr td:nth-child({n})")
 
 
+_DIAS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+
+def _ver(d) -> str:
+    """Una fecha como la muestra la pantalla: "lun 16/11" (con el año si no es este)."""
+    anio = "" if d.year == datos.HOY.year else f"/{str(d.year)[2:]}"
+    return f"{_DIAS[d.weekday()]} {d.day}/{d.month}{anio}"
+
+
 def _vence(delta: int) -> str:
-    return datos.HOY.fromordinal(datos.HOY.toordinal() + delta).isoformat()
+    return _ver(datos.HOY.fromordinal(datos.HOY.toordinal() + delta))
 
 
 # ── Préstamos ───────────────────────────────────────────────────────────────
@@ -84,7 +95,7 @@ def test_prestamos_todos_con_su_estado(bibliotecaria: Page):
     expect(ana.locator(".badge")).to_have_text("Vencido")
     bruno = _filas(page).filter(has_text="Ficciones")
     expect(bruno.locator("td").nth(5)).to_have_text(_vence(3))
-    expect(bruno.locator(".badge")).to_have_text("En préstamo")
+    expect(bruno.locator(".badge")).to_have_text("Al día")
     expect(_filas(page).filter(has_text="Operación masacre").locator(".badge")).to_have_text(
         "Vencido")
 
@@ -190,7 +201,8 @@ def _buscar_socio(page: Page, termino: str) -> None:
 def test_socios_buscar_por_apellido_y_por_carnet(bibliotecaria: Page):
     page = bibliotecaria
     ir_a(page, "members")
-    expect(page.locator("#tableWrap")).to_contain_text("Buscá un socio")
+    expect(page.locator("#padron .pd-fila")).to_have_count(3)     # de entrada, el padrón de activos
+    expect(page.locator("#tableWrap")).to_be_empty()               # la búsqueda en Koha, recién al pedirla
 
     _buscar_socio(page, "Gómez")
     expect(_filas(page)).to_have_count(1)
@@ -226,21 +238,21 @@ def test_socios_ficha_completa_y_volver(bibliotecaria: Page):
     expect(datos_ficha).to_contain_text("Carnet 100 · Categoría Activo")
     expect(datos_ficha).to_contain_text("ana@example.org · 11-1111-1111")
     expect(datos_ficha).to_contain_text("Calle Falsa 123, Buenos Aires")
-    expect(datos_ficha).to_contain_text("Socio desde 2020-03-01")
+    expect(datos_ficha).to_contain_text("Socio desde marzo de 2020")
     expect(page.locator("#listView")).to_be_hidden()
 
-    vigentes = ficha.locator(".seccion", has=page.locator("h3", has_text="Préstamos vigentes"))
+    vigentes = ficha.locator(".seccion", has=page.locator("h3", has_text="Libros que tiene"))
     expect(vigentes.locator(".count")).to_have_text("1")
     expect(vigentes.locator("tbody tr")).to_have_count(1)
     expect(vigentes.locator("tbody tr")).to_contain_text("B-001")
     expect(vigentes.locator("tbody tr")).to_contain_text("Rayuela")
     expect(vigentes.locator("tbody tr")).to_contain_text(_vence(-10))
 
-    historial = ficha.locator(".seccion", has=page.locator("h3", has_text="Historial"))
+    historial = ficha.locator(".seccion", has=page.locator("h3", has_text="Lo que leyó"))
     expect(historial.locator(".count")).to_have_text("1")
     expect(historial.locator("tbody tr")).to_contain_text("El Aleph")
     expect(historial.locator("tbody tr")).to_contain_text("Borges")
-    expect(historial.locator("tbody tr")).to_contain_text("2026-01-24")
+    expect(historial.locator("tbody tr")).to_contain_text(_ver(datetime.date(2026, 1, 24)))
 
     notas = ficha.locator(".seccion", has=page.locator("h3", has_text="Notas"))
     expect(notas.locator(".count")).to_have_text("1")
@@ -262,9 +274,9 @@ def test_socios_ficha_sin_historial_ni_notas(bibliotecaria: Page):
 
     ficha = page.locator("#fichaView")
     expect(ficha.locator("h2")).to_have_text("Bruno Gómez")
-    vigentes = ficha.locator(".seccion", has=page.locator("h3", has_text="Préstamos vigentes"))
+    vigentes = ficha.locator(".seccion", has=page.locator("h3", has_text="Libros que tiene"))
     expect(vigentes).to_contain_text("Ficciones")
-    historial = ficha.locator(".seccion", has=page.locator("h3", has_text="Historial"))
+    historial = ficha.locator(".seccion", has=page.locator("h3", has_text="Lo que leyó"))
     expect(historial.locator(".count")).to_have_text("0")
     expect(historial).to_contain_text("Sin registros.")
     # Bruno tiene dos notas: la de cuotas va plegada aparte; la novedad vieja, a la vista
@@ -286,7 +298,7 @@ def test_socios_ficha_de_quien_no_tiene_notas(bibliotecaria: Page):
     expect(ficha.locator("h2")).to_have_text("Diego Díaz")
     expect(ficha).to_contain_text("Categoría Baja")
     expect(ficha).to_contain_text("Este socio no tiene notas en Koha.")
-    expect(ficha.locator(".seccion", has=page.locator("h3", has_text="Préstamos vigentes"))
+    expect(ficha.locator(".seccion", has=page.locator("h3", has_text="Libros que tiene"))
            .locator(".count")).to_have_text("0")
 
 
@@ -409,73 +421,67 @@ def test_notas_abren_la_ficha_y_se_resuelven_ahi(bibliotecaria: Page):
         "Resuelta por biblio")
 
 
-# ── Inicio y panel estratégico ──────────────────────────────────────────────
-def test_inicio_con_los_prestamos(bibliotecaria: Page):
+# ── Panorama: cómo viene la biblioteca en el tiempo ─────────────────────────
+def _sql_panorama(base):
+    def sql(consulta: str) -> list[dict]:
+        l = " ".join(consulta.split()).lower()
+        if "as act" in l and "from statistics where" in l:
+            return [{"act": "3412", "ant": "3160"}]
+        if "count(distinct case" in l:
+            return [{"act": 246, "ant": 234}]
+        if "dateenrolled >=" in l and "as act" in l:
+            return [{"act": 38, "ant": 43}]
+        if "year(datetime) as anio" in l:
+            return [{"anio": 2025, "prestamos": 3500, "lectores": 300}, {"anio": 2026, "prestamos": 3412, "lectores": 246}]
+        if "month(datetime) as mes" in l:
+            return [{"mes": m, "prestamos": v} for m, v in enumerate([5, 6, 92, 8, 7, 6, 1, 4, 7, 88, 7, 5], 1)]
+        if "from items where" in l:
+            return [{"total": 1000, "nunca": 380, "nuevos": 21}]
+        if "as ejemplares" in l:
+            return [{"titulo": "Cometierra", "autor": "Dolores Reyes", "prestamos": 37, "ejemplares": 1}]
+        return base(consulta)
+    return sql
+
+
+def test_panorama_sin_datos_no_rompe(bibliotecaria: Page):
     page = bibliotecaria
     ir_a(page, "stats")
-    expect(page.locator("#pageTitle")).to_have_text("Inicio")
-    for etiqueta, valor in [("Préstamos activos", "3"), ("Vencidos", "2"), ("En préstamo", "1"),
-                            ("% vencidos", "66.7%"), ("Socios con préstamos", "3"),
-                            ("Socios que deben", "2")]:
-        expect(_kpi(page, "#statsContent", etiqueta)).to_have_text(valor)
-    # El catálogo viene vacío en las pruebas: se muestra en cero, sin error.
-    expect(page.locator("#catalogSection h2")).to_have_text("Catálogo")
-    expect(_kpi(page, "#catalogSection", "Ejemplares inventariados")).to_have_text("0")
-    expect(_kpi(page, "#catalogSection", "% sin circular")).to_have_text("0%")
-    expect(page.locator("#statsContent .msg.error")).to_have_count(0)
+    expect(page.locator("#pageTitle")).to_have_text("Panorama")
+    c = page.locator("#statsContent")
+    expect(c.locator(".pn-k")).to_have_count(4)
+    expect(c.locator("#pnAnios .graf-vacio")).to_contain_text("Todavía no hay préstamos")
+    expect(c.locator(".msg.error")).to_have_count(0)
+    # Lo que ya está en Hoy no se repite acá.
+    expect(c).not_to_contain_text("Socios con más libros")
+    expect(c).not_to_contain_text("Estado de los préstamos")
 
 
-def test_inicio_con_catalogo(bibliotecaria: Page, monkeypatch):
-    sql_con_notas = datos.sql
-
-    def sql(consulta: str) -> list[dict]:
-        if "AS ejemplares" in consulta:
-            return [{"ejemplares": "1200", "titulos": "950", "sin_circular": "300",
-                     "perdidos": "7", "danados": "4", "retirados": "6"}]
-        if "i.issues AS count" in consulta:
-            return [{"label": "Rayuela", "count": "41"}]
-        return sql_con_notas(consulta)
-
+def test_panorama_con_numeros(bibliotecaria: Page, monkeypatch):
+    monkeypatch.setattr(datos, "sql", _sql_panorama(datos.sql))
     page = bibliotecaria
     ir_a(page, "stats")
-    expect(_kpi(page, "#catalogSection", "Ejemplares inventariados")).to_have_text("0")
-    # Llegan datos nuevos de Koha: "Actualizar" los vuelve a leer (el catálogo va cacheado).
-    monkeypatch.setattr(datos, "sql", sql)
-    page.get_by_role("button", name="↻ Actualizar").click()
-    for etiqueta, valor in [("Ejemplares inventariados", "1.200"), ("Títulos", "950"),
-                            ("Nunca circularon", "300"), ("% sin circular", "25%"),
-                            ("Perdidos", "7"), ("Dañados / retirados", "10")]:
-        expect(_kpi(page, "#catalogSection", etiqueta)).to_have_text(valor)
+    c = page.locator("#statsContent")
+    k = c.locator(".pn-k")
+    expect(k.nth(0)).to_contain_text("3.412")
+    expect(k.nth(0)).to_contain_text("▲ 8% que el año pasado")
+    expect(k.nth(2)).to_contain_text("▼ 12% que el año pasado")       # socios nuevos: bajaron
+    expect(k.nth(3)).to_contain_text("38%")                            # del acervo nunca salió
+    expect(c.locator(".pn-dato")).to_contain_text("Marzo y octubre son los meses con más préstamos")
+    expect(c.locator(".pn-libro")).to_contain_text("1 ejemplar · comprar otro")
+    expect(c.locator("#pnAnios .apexcharts-canvas")).to_have_count(1)
+    # "Desde siempre" no compara con nada.
+    c.locator('[data-pn="siempre"]').click()
+    expect(c.locator('[data-pn="siempre"]')).to_have_class("active")
+    expect(c.locator(".pn-k").nth(0)).not_to_contain_text("que el año pasado")
 
 
-def test_estrategia_sin_datos_no_rompe(bibliotecaria: Page):
+def test_panorama_escribir_a_los_que_nunca_sacaron(bibliotecaria: Page):
     page = bibliotecaria
-    ir_a(page, "estrategia")
-    expect(page.locator("#pageTitle")).to_have_text("Panel estratégico")
-    contenido = page.locator("#estrategiaContent")
-    expect(contenido.locator("h2")).to_have_text(
-        [re.compile("Crecimiento de la biblioteca"), "Socios",
-         "Acervo: crecimiento y antigüedad", "Estacionalidad"])
-    expect(contenido.locator(".kpi")).to_have_count(4)
-    expect(contenido.locator(".msg.error")).to_have_count(0)
-
-
-def test_estrategia_con_numeros(bibliotecaria: Page, monkeypatch):
-    sql_con_notas = datos.sql
-
-    def sql(consulta: str) -> list[dict]:
-        if "AS activos12" in consulta:
-            return [{"total": "1500", "activos12": "600", "nunca": "300"}]
-        if "AS total_items" in consulta:
-            return [{"total_items": "1000", "nuevos12": "50", "ult5": "400"}]
-        return sql_con_notas(consulta)
-
-    monkeypatch.setattr(datos, "sql", sql)
-    page = bibliotecaria
-    ir_a(page, "estrategia")
-    c = "#estrategiaContent"
-    expect(_kpi(page, c, "Socios registrados")).to_have_text("1.500")
-    expect(_kpi(page, c, "40% activos (último año)")).to_have_text("600")
-    expect(_kpi(page, c, "Dormidos (sin sacar +1 año)")).to_have_text("600")
-    expect(_kpi(page, c, "Nunca sacaron")).to_have_text("300")
-    expect(page.locator(c)).to_contain_text("600 socios dormidos = oportunidad de reactivación")
+    ir_a(page, "stats")
+    # Con los datos de prueba nadie tiene préstamos registrados en la estadística: Ana y
+    # Bruno (con mail) figuran como "nunca sacaron"; Diego es baja y no cuenta.
+    fila = page.locator(".pn-lect", has_text="Nunca sacaron")
+    expect(fila.locator(".n")).to_have_text("3")
+    fila.get_by_role("button", name="Escribirles (2)").click()
+    expect(page.locator("#a_nombre")).to_have_value("Socios · Nunca sacaron libros")
+    expect(page.locator("#a_para [data-elegido]")).to_have_count(2)
