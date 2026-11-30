@@ -59,7 +59,7 @@ async def test_send_campaign_real_usa_send_sync(monkeypatch):
     monkeypatch.setattr(mail.settings, "mail_provider", "smtp")
     monkeypatch.setattr(mail.settings, "smtp_host", "smtp.test")
     enviados = {}
-    def fake(msgs):
+    def fake(msgs, on_result=None):
         enviados["n"] = len(msgs)
         return [{"email": m["to"], "status": "sent", "detail": ""} for m in msgs]
     monkeypatch.setattr(mail, "_send_sync", fake)
@@ -87,7 +87,7 @@ async def test_send_campaign_resend(monkeypatch):
     monkeypatch.setattr(mail.settings, "resend_api_key", "re_test")
     monkeypatch.setattr(mail.settings, "mail_from", "biblioteca@dominio.org")
     usados = {}
-    def fake(msgs):
+    def fake(msgs, on_result=None):
         usados["from"] = msgs[0]["from"]
         return [{"email": m["to"], "status": "sent", "detail": ""} for m in msgs]
     monkeypatch.setattr(mail, "_send_resend", fake)

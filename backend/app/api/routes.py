@@ -1517,6 +1517,8 @@ async def auto_run(rid: str, body: dict = Body(default={}),
     try:
         return await auto_mail.run_report(rep, test_to=(body or {}).get("test_to") or None,
                                           usuario=ses.usuario)
+    except auto_mail.EnvioEnCurso as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1547,6 +1549,32 @@ async def envios_detalle(run_id: str, _: Sesion = Depends(requiere(permisos.MAIL
     if not run:
         raise HTTPException(status_code=404, detail="Envío no encontrado (puede haber sido podado).")
     return run
+
+
+@router.post("/envios/{run_id}/reanudar", tags=["envios"])
+async def envios_reanudar(run_id: str, _: Sesion = Depends(requiere(permisos.MAILS))):
+    """Le manda el envío solo a los que faltan."""
+    if settings.mail_dry_run:
+        raise HTTPException(status_code=400, detail="Los mails están en modo simulado: no se manda nada.")
+    try:
+        return await auto_mail.reanudar(run_id)
+    except auto_mail.EnvioEnCurso as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/envios/{run_id}/cancelar", tags=["envios"])
+async def envios_cancelar(run_id: str, _: Sesion = Depends(requiere(permisos.MAILS))):
+    """Deja de intentar con los que faltan."""
+    try:
+        return {"ok": True, "cancelados": await asyncio.to_thread(auto_mail.cancelar_pendientes, run_id)}
+    except auto_mail.EnvioEnCurso as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 # Píxel de apertura. PÚBLICO a propósito: lo pide el cliente de correo del socio,

@@ -17,6 +17,7 @@ import html
 import logging
 import re
 import smtplib
+import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
@@ -219,30 +220,130 @@ def _send_sync(messages: list[dict]) -> list[dict]:
     return results
 
 
-def _send_resend(messages: list[dict]) -> list[dict]:
-    """Manda por la API HTTPS de Resend (funciona en Railway, que bloquea SMTP)."""
+# Motivos por los que un mail queda PENDIENTE (no salió, pero se puede mandar después).
+LIMITE_DIA, LIMITE_MES, VELOCIDAD = "limite_dia", "limite_mes", "velocidad"
+_EXPLICA = {
+    LIMITE_DIA: "Se llegó al máximo de mails por día.",
+    LIMITE_MES: "Se llegó al máximo de mails por mes.",
+    VELOCIDAD: "El servicio de mails estaba ocupado.",
+}
+_PAUSA = 0.2              # entre mail y mail: unos 5 por segundo (Resend acepta hasta 10)
+_REINTENTOS = 4
+
+
+def motivo_de(detalle: str | None) -> str | None:
+    """Si un rechazo es pasajero, cuál es. Entiende también los textos viejos del historial."""
+    d = str(detalle or "").lower()
+    if "429" not in d:
+        return None
+    if "monthly_quota" in d or "monthly email" in d:
+        return LIMITE_MES
+    if "daily_quota" in d or "daily email" in d:
+        return LIMITE_DIA
+    return VELOCIDAD
+
+
+def explicar(detalle: str | None) -> str:
+    """El motivo en palabras para quien usa la app; lo técnico queda en el registro."""
+    d = str(detalle or "")
+    motivo = motivo_de(d)
+    if motivo:
+        return _EXPLICA[motivo]
+    if d.startswith("email no válido"):
+        return "La dirección de mail está mal escrita. Corregila en Koha."
+    if d.startswith("Resend 422"):
+        return "El servicio de mails no aceptó la dirección. Revisala en Koha."
+    if d.startswith(("Resend 401", "Resend 403")):
+        return "El servicio de mails rechazó el envío. Avisale a quien mantiene la app."
+    if d.startswith("Resend 5"):
+        return "El servicio de mails tuvo un problema."
+    return d
+
+
+def _post_resend(client, payload: dict, headers: dict, m: dict) -> dict:
+    """Un mail, con reintentos. La clave de idempotencia evita que un reintento lo duplique."""
+    if m.get("clave"):
+        headers = {**headers, "Idempotency-Key": m["clave"]}
+    duda = False
+    for intento in range(_REINTENTOS):
+        ultimo = intento == _REINTENTOS - 1
+        try:
+            r = client.post("https://api.resend.com/emails", json=payload, headers=headers)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Resend sin respuesta: %s", exc)
+            duda = True
+            if not m.get("clave") or ultimo:   # sin clave, reintentar podría mandarlo dos veces
+                break
+            time.sleep(1 + intento)
+            continue
+        if r.status_code in (200, 201):
+            try:
+                msg_id = (r.json() or {}).get("id") or ""
+            except Exception:  # noqa: BLE001
+                msg_id = ""
+            return {**_res(m, "sent"), "provider_id": msg_id}
+        detalle = f"Resend {r.status_code}: {r.text[:200]}"
+        logger.warning("%s", detalle)
+        if r.status_code == 409:              # esa clave ya se usó o está en curso
+            duda = True
+            if "concurrent" in detalle and not ultimo:
+                time.sleep(1 + intento)
+                continue
+            break
+        motivo = motivo_de(detalle)
+        if duda and motivo in (LIMITE_DIA, LIMITE_MES):
+            break                             # el intento anterior pudo haber salido
+        if motivo in (LIMITE_DIA, LIMITE_MES):
+            return {**_res(m, "pending", _EXPLICA[motivo]), "motivo": motivo}
+        if motivo == VELOCIDAD:
+            if ultimo and duda:
+                break
+            if ultimo:
+                return {**_res(m, "pending", _EXPLICA[motivo]), "motivo": motivo}
+            try:
+                espera = float(r.headers.get("retry-after") or 1 + intento)
+            except (TypeError, ValueError):
+                espera = 1 + intento
+            time.sleep(min(max(espera, 0.5), 10))
+            continue
+        if r.status_code >= 500:
+            duda = True
+            if not m.get("clave") or ultimo:
+                break
+            time.sleep(1 + intento)
+            continue
+        return _res(m, "error", explicar(detalle))
+    return _res(m, "error", "No se pudo confirmar si salió. No se reintenta solo, para no mandarlo dos veces."
+                if duda else "No salió.")
+
+
+def _send_resend(messages: list[dict], on_result=None) -> list[dict]:
+    """Manda por la API HTTPS de Resend (funciona en Railway, que bloquea SMTP).
+
+    Va despacio a propósito. Si se llega al límite del día o del mes, FRENA: los que
+    faltan quedan pendientes (no se intenta uno por uno).
+    """
     import httpx
     results: list[dict] = []
     headers = {"Authorization": f"Bearer {settings.resend_api_key}", "Content-Type": "application/json"}
+    corte = None
     with httpx.Client(timeout=30) as client:
-        for m in messages:
-            payload = {"from": m["from"], "to": [m["to"]], "subject": m["subject"],
-                       "html": m["html"], "text": m["plain"]}
-            if m.get("reply_to"):
-                payload["reply_to"] = [m["reply_to"]]
-            try:
-                r = client.post("https://api.resend.com/emails", json=payload, headers=headers)
-                if r.status_code in (200, 201):
-                    # Guardamos el id de Resend: sirve para rastrear el envío en su panel.
-                    try:
-                        msg_id = (r.json() or {}).get("id") or ""
-                    except Exception:  # noqa: BLE001
-                        msg_id = ""
-                    results.append({**_res(m, "sent"), "provider_id": msg_id})
-                else:
-                    results.append(_res(m, "error", f"Resend {r.status_code}: {r.text[:160]}"))
-            except Exception as exc:  # noqa: BLE001
-                results.append(_res(m, "error", str(exc)))
+        for n, m in enumerate(messages):
+            if corte:
+                res = {**_res(m, "pending", _EXPLICA[corte]), "motivo": corte}
+            else:
+                if n:
+                    time.sleep(_PAUSA)
+                payload = {"from": m["from"], "to": [m["to"]], "subject": m["subject"],
+                           "html": m["html"], "text": m["plain"]}
+                if m.get("reply_to"):
+                    payload["reply_to"] = [m["reply_to"]]
+                res = _post_resend(client, payload, headers, m)
+                if res.get("motivo") in (LIMITE_DIA, LIMITE_MES):
+                    corte = res["motivo"]
+            results.append(res)
+            if on_result and not corte:
+                on_result(res)
     return results
 
 
@@ -266,11 +367,17 @@ async def send_campaign(
     recipients: list[dict],
     dry_run: bool,
     test_to: str | None = None,
+    reanudable: bool = False,
+    on_result=None,
 ) -> dict:
     """Renderiza y envía la campaña. `recipients` = lista de dicts con:
        email, vars (dict), subject (override|None), body (override|None),
        html (dict opcional var->HTML para listas que llegan como tabla),
        track_url (opcional: píxel de apertura de ese destinatario).
+
+    `reanudable`: quien llama sabe seguir después con los "pending". Si no, un mail que
+    quedó pendiente se informa como error (nadie lo retomaría).
+    `on_result(res)`: se llama desde otro hilo con cada resultado, para ir guardándolo.
 
     Los `resultados` vuelven EN EL ORDEN de `recipients` y con su `idx`, para poder
     cruzar después quién recibió qué (lo usa el historial).
@@ -302,6 +409,7 @@ async def send_campaign(
         tpl = r.get("body") or body_tpl
         prepared.append({
             "to": to_addr, "from": from_hdr, "reply_to": reply_to, "idx": i, "nombre": nombre,
+            "clave": r.get("clave"),
             "subject": render(r.get("subject") or subject_tpl, variables),
             "plain": render(tpl, variables),
             "html": _wrap_html(render_html(tpl, variables, r.get("html")), r.get("track_url")),
@@ -315,7 +423,7 @@ async def send_campaign(
     elif provider == "resend":
         if not settings.resend_api_key:
             raise RuntimeError("Falta RESEND_API_KEY.")
-        sent_results = await asyncio.to_thread(_send_resend, prepared)
+        sent_results = await asyncio.to_thread(_send_resend, prepared, on_result)
         results.extend(sent_results)
         enviados = sum(1 for x in sent_results if x["status"] == "sent")
     else:
@@ -324,6 +432,11 @@ async def send_campaign(
         sent_results = await asyncio.to_thread(_send_sync, prepared)
         results.extend(sent_results)
         enviados = sum(1 for x in sent_results if x["status"] == "sent")
+
+    if not reanudable:
+        for x in results:
+            if x["status"] == "pending":
+                x["status"] = "error"
 
     # Devolver en el orden original: los "sin email" se acumulan aparte y si no,
     # aparecerían todos juntos al principio, descolocados respecto de la lista real.
@@ -335,6 +448,7 @@ async def send_campaign(
         "total": len(recipients),
         "preparados": len(prepared),
         "enviados": enviados if not dry_run else 0,
+        "pendientes": sum(1 for x in results if x["status"] == "pending"),
         "simulados": len(prepared) if dry_run else 0,
         "resultados": results,
     }

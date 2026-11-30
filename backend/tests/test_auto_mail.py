@@ -91,7 +91,7 @@ async def test_run_report_registra_en_historial(store, monkeypatch):
         return {"recipients": [{"email": "ana@b.com", "vars": {"nombre": "Ana"}},
                                {"email": None, "vars": {"nombre": "Beto"}}],
                 "con_email": 1, "sin_email": 1}
-    async def fake_send(subject, body, recipients, dry_run, test_to=None):
+    async def fake_send(subject, body, recipients, dry_run, test_to=None, **kw):
         return {"total": 2, "enviados": 1, "resultados": [
             {"email": "ana@b.com", "status": "sent", "idx": 0},
             {"email": "(sin email)", "status": "skipped", "detail": "socio sin email", "idx": 1}]}
@@ -122,7 +122,7 @@ async def test_automaticos_respetan_mail_dry_run(store, monkeypatch):
     async def recs(rep):
         return {"recipients": [{"email": "ana@b.com", "vars": {"nombre": "Ana"}}],
                 "con_email": 1, "sin_email": 0}
-    async def fake_send(subject, body, recipients, dry_run, test_to=None):
+    async def fake_send(subject, body, recipients, dry_run, test_to=None, **kw):
         visto["dry_run"] = dry_run
         return {"total": 1, "enviados": 0, "simulados": 1, "dry_run": dry_run,
                 "resultados": [{"email": "ana@b.com", "status": "simulado", "idx": 0}]}

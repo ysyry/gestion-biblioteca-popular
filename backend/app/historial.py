@@ -20,6 +20,7 @@ lo que recibió y ocupa mucho menos.
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime, timezone
 
 from . import mail, storage, tracking
@@ -30,6 +31,8 @@ logger = logging.getLogger("historial")
 INDEX_KEY = "envios_index"
 RUN_PREFIX = "envio_"
 _LEGACY_KEY = "auto_mail_history"    # formato anterior (solo automáticos, todo en una clave)
+
+_LOCK = threading.RLock()   # aperturas y envíos en curso escriben las mismas claves
 
 _MAX_RUNS = 200        # ejecuciones guardadas (las más viejas se podan con su detalle)
 _MAX_VAR_LEN = 4000    # corte de seguridad por variable, para que un dato raro no infle la base
@@ -93,6 +96,8 @@ def _contadores(dests: list[dict]) -> dict:
             "enviados": st.count("sent"),
             "sin_email": st.count("skipped"),
             "errores": st.count("error"),
+            "pendientes": st.count("pending"),     # no salieron todavía: se mandan después
+            "omitidos": st.count("omitido"),       # ya no corresponde mandárselo
             "simulados": st.count("simulado")}
 
 
@@ -126,6 +131,8 @@ def destinatarios(recipients: list[dict], results: list[dict]) -> list[dict]:
             continue
         out[i]["status"] = res.get("status", "")
         out[i]["detail"] = res.get("detail", "")
+        if res.get("motivo"):
+            out[i]["motivo"] = res["motivo"]
         enviado_a = res.get("email") or ""
         if enviado_a and enviado_a != out[i]["email"]:
             out[i]["enviado_a"] = enviado_a       # envío de prueba: fue a otra dirección
@@ -136,7 +143,7 @@ def save_run(*, run_id: str, origen: str, titulo: str, subject_tpl: str, body_tp
              dests: list[dict], report_id: str | None = None, tipo: str | None = None,
              trigger: str = "manual", usuario: str = "", test_to: str | None = None,
              dry_run: bool = False, ok: bool = True, error: str | None = None,
-             seguimiento: bool = False) -> dict:
+             seguimiento: bool = False, para: dict | None = None) -> dict:
     """Guarda el detalle del envío y su resumen en el índice. Devuelve el resumen."""
     resumen = {
         "run_id": run_id, "ts": _now(), "origen": origen, "titulo": titulo,
@@ -145,16 +152,17 @@ def save_run(*, run_id: str, origen: str, titulo: str, subject_tpl: str, body_tp
         "ok": ok, "error": error,
         **_contadores(dests), "aperturas": 0, "seguimiento": bool(seguimiento),
     }
-    storage.set(_run_key(run_id), {**resumen, "subject_tpl": subject_tpl or "",
-                                   "body_tpl": body_tpl or "", "destinatarios": dests})
-    idx = _read_index()
-    idx.insert(0, resumen)
-    for viejo in idx[_MAX_RUNS:]:               # poda: borra el detalle de lo que sale del índice
-        try:
-            storage.delete(_run_key(viejo["run_id"]))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("No se pudo podar el envío %s: %s", viejo.get("run_id"), exc)
-    storage.set(INDEX_KEY, idx[:_MAX_RUNS])
+    with _LOCK:
+        storage.set(_run_key(run_id), {**resumen, "subject_tpl": subject_tpl or "",
+                                       "body_tpl": body_tpl or "", "destinatarios": dests, "para": para})
+        idx = _read_index()
+        idx.insert(0, resumen)
+        for viejo in idx[_MAX_RUNS:]:               # poda: borra el detalle de lo que sale del índice
+            try:
+                storage.delete(_run_key(viejo["run_id"]))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("No se pudo podar el envío %s: %s", viejo.get("run_id"), exc)
+        storage.set(INDEX_KEY, idx[:_MAX_RUNS])
     return resumen
 
 
@@ -165,6 +173,42 @@ def record(**kwargs) -> dict | None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("No se pudo guardar el historial del envío: %s", exc)
         return None
+
+
+def actualizar(run_id: str, cambios: dict[int, dict] | None = None, **campos) -> dict | None:
+    """Cambia destinatarios (`{posición: {...}}`) y/o datos del envío. Devuelve el resumen.
+
+    Relee antes de escribir: entre medio alguien puede haber abierto el mail.
+    """
+    with _LOCK:
+        run = storage.get(_run_key(run_id))
+        if not run:
+            return None
+        dests = run.get("destinatarios") or []
+        for i, c in (cambios or {}).items():
+            if 0 <= i < len(dests):
+                dests[i].update(c)
+        campos = {**campos, **_contadores(dests)}
+        run.update(campos)
+        storage.set(_run_key(run_id), run)
+        items = _read_index()
+        for h in items:
+            if h.get("run_id") == run_id:
+                h.update(campos)
+                storage.set(INDEX_KEY, items)
+                return h
+    return None
+
+
+def crudo(run_id: str) -> dict | None:
+    """El envío tal como está guardado (sin renderizar los mensajes)."""
+    return storage.get(_run_key(run_id))
+
+
+def con_pendientes(report_id: str | None = None) -> list[dict]:
+    """Envíos a los que todavía les falta gente, del más viejo al más nuevo."""
+    return [h for h in reversed(_read_index()) if h.get("pendientes")
+            and (report_id is None or h.get("report_id") == report_id)]
 
 
 # ── Leer ────────────────────────────────────────────────────────────────────
@@ -215,7 +259,7 @@ def get_run(run_id: str) -> dict | None:
     dests = []
     for d in run.get("destinatarios") or []:
         v = d.get("vars") or {}
-        dests.append({**d,
+        dests.append({**d, "detail": mail.explicar(d.get("detail")),
                       "subject": mail.render(d.get("subject") or subject_tpl, v),
                       "body": mail.render(d.get("body") or body_tpl, v)})
     return {**run, "destinatarios": dests}
@@ -224,29 +268,30 @@ def get_run(run_id: str) -> dict | None:
 # ── Aperturas ───────────────────────────────────────────────────────────────
 def record_open(run_id: str, idx: int) -> bool:
     """Registra que el destinatario `idx` del envío `run_id` abrió el mail."""
-    run = storage.get(_run_key(run_id))
-    if not run:
-        return False
-    dests = run.get("destinatarios") or []
-    if not (0 <= idx < len(dests)):
-        return False
-    d = dests[idx]
-    primera = not d.get("opened_at")
-    ahora = _now()
-    if primera:
-        d["opened_at"] = ahora
-    d["opens"] = int(d.get("opens") or 0) + 1
-    d["last_open"] = ahora
-    aperturas = sum(1 for x in dests if x.get("opened_at"))
-    run["aperturas"] = aperturas
-    storage.set(_run_key(run_id), run)
-    if primera:                                  # el índice solo cambia cuando alguien abre por 1ª vez
-        items = _read_index()
-        for h in items:
-            if h.get("run_id") == run_id:
-                h["aperturas"] = aperturas
-                storage.set(INDEX_KEY, items)
-                break
+    with _LOCK:
+        run = storage.get(_run_key(run_id))
+        if not run:
+            return False
+        dests = run.get("destinatarios") or []
+        if not (0 <= idx < len(dests)):
+            return False
+        d = dests[idx]
+        primera = not d.get("opened_at")
+        ahora = _now()
+        if primera:
+            d["opened_at"] = ahora
+        d["opens"] = int(d.get("opens") or 0) + 1
+        d["last_open"] = ahora
+        aperturas = sum(1 for x in dests if x.get("opened_at"))
+        run["aperturas"] = aperturas
+        storage.set(_run_key(run_id), run)
+        if primera:                                  # el índice solo cambia cuando alguien abre por 1ª vez
+            items = _read_index()
+            for h in items:
+                if h.get("run_id") == run_id:
+                    h["aperturas"] = aperturas
+                    storage.set(INDEX_KEY, items)
+                    break
     return True
 
 

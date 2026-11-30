@@ -129,6 +129,9 @@ try:
         # Las reservas que Google no aceptó (caído, sin permiso) se reintentan solas.
         _scheduler.add_job(calendario_google.reintentar_pendientes, "interval", minutes=15,
                            id="google_reservas", replace_existing=True)
+        # Envíos que quedaron a medias (límite diario de mails, reinicio): siguen solos.
+        _scheduler.add_job(auto_mail.reanudar_pendientes, "interval", minutes=15,
+                           id="reanudar_envios", replace_existing=True)
         # Los datos de socios (Koha tarda) se mantienen frescos para Mails y Hoy.
         _scheduler.add_job(auto_mail.precargar, "interval", minutes=10,
                            id="precargar_socios", replace_existing=True)

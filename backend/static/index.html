@@ -1076,6 +1076,11 @@
   }
   /* Uso y errores */
   .uso-grid { display:grid; grid-template-columns:minmax(0,1fr) 400px; gap:1.2rem; align-items:start; }
+  #a_run.con-pend { display:none; }
+  .env-pend { background:#FFF1E3; border:1px solid #f6d3ae; border-radius:14px; padding:1rem 1.2rem; margin-bottom:.9rem; }
+  .env-pend h3 { margin:0; color:var(--navy); font-size:1.05rem; } .env-pend p { margin:.3rem 0 .7rem; font-size:.86rem; line-height:1.5; }
+  .env-pend .pista { height:8px; border-radius:4px; background:#fff; overflow:hidden; margin-bottom:.8rem; } .env-pend .pista i { display:block; height:100%; background:var(--navy); }
+  .env-pend .acc { display:flex; flex-wrap:wrap; gap:.6rem; } .env-pend .acc button { width:auto; margin:0; }
   .uso-col { display:flex; flex-direction:column; gap:1.2rem; }
   .uso-card { margin:0; } .uso-card h3 { margin:0; color:var(--navy); font-size:1.02rem; }
   .uso-err { display:flex; align-items:flex-start; gap:.7rem; padding:.7rem 0; border-top:1px solid var(--line); }
@@ -1695,13 +1700,19 @@ async function loadHoy(){
     html:quienes(vencen,true), b:"Ver", ir:"loans"});
   if(venc.length) tareas.push({ic:hoyIc("reloj","at"), t:`${plural(venc.length,"libro vencido","libros vencidos")}`,
     html:quienes(venc,false), b:"Ver", ir:"loans"});
+  ((env&&env.items)||[]).forEach(h=>{
+    if(h.pendientes) tareas.unshift({ic:hoyIc("mail","at"), t:`«${h.titulo||"Envío"}»: ${h.pendientes===1?"falta":"faltan"} ${h.pendientes} de ${(h.enviados||0)+h.pendientes}`,
+      s:`${porQueFalta(h)} ${cuandoSigue(h)}`, b:"Ver", ir:"auto", envio:h.report_id});
+    else if(h.completado && Date.now()-new Date(h.completado).getTime() < 2*864e5) tareas.push({ic:hoyIc("ok","ok"), t:`«${h.titulo||"Envío"}» terminó de mandarse`,
+      s:`Le salió a ${plural(h.enviados||0,"socio")}${h.errores?`; ${plural(h.errores,"mail no salió","mails no salieron")}`:""}.`, b:"Ver", ir:"auto", envio:h.report_id});
+  });
   const hace30=Date.now()-30*864e5;
   const fallos=((env&&env.items)||[]).filter(x=>new Date(x.ts).getTime()>=hace30).reduce((n,x)=>n+(x.errores||0),0);
   if(fallos) tareas.push({ic:hoyIc("mail","at"), t:`${plural(fallos,"mail no salió","mails no salieron")} este mes`,
     s:"Casi siempre es un email mal cargado en Koha.", b:"Ver detalle", ir:"envios"});
   const tareasHTML = tareas.length
     ? tareas.map(x=>`<div class="hoy-tarea">${x.ic}<div class="tx"><b>${esc(x.t)}</b><span>${x.html||esc(x.s)}</span></div>
-        <button type="button" class="btn-sec" data-ir="${x.ir}">${esc(x.b)}</button></div>`).join("")
+        <button type="button" class="btn-sec" data-ir="${x.ir}"${x.envio?` data-envio="${esc(x.envio)}"`:""}>${esc(x.b)}</button></div>`).join("")
     : `<div class="hoy-tarea">${hoyIc("ok","ok")}<div class="tx"><b>Todo en orden por hoy</b><span>No hay pendientes urgentes.</span></div></div>`;
 
   // Números chicos
@@ -1738,7 +1749,7 @@ async function loadHoy(){
         ${puede("koha")?`<div class="hoy-card" id="hoySocios"><div class="hoy-card-cab"><h3>Socios</h3></div>${SKEL}</div>`:""}</div>
       <div class="hoy-col">${pizHTML}${agHTML}</div>
     </div>`;
-  el.querySelectorAll("[data-ir]").forEach(b=>b.onclick=()=>selectTab(b.dataset.ir));
+  el.querySelectorAll("[data-ir]").forEach(b=>b.onclick=()=>{ if(b.dataset.envio) autoSel=b.dataset.envio; selectTab(b.dataset.ir); });
   el.querySelectorAll(".hoy-socio[data-card]").forEach(b=>b.onclick=()=>{ selectTab("members"); openFicha(b.dataset.card); });
   if(puede("koha")) cargarSociosHoy();
 }
@@ -3927,6 +3938,7 @@ function renderAutoForm(r){
     <button type="button" class="btn-sec" id="a_test">Enviar prueba</button>
     <span class="meta">${esS?"Le llega a esa dirección el mail del primer socio de la lista.":"Le llega el resumen a esa dirección."}</span>
   </div>
+  <div id="a_pend"></div>
   <div id="a_result"></div>
   <div class="env-grid">
     <div class="hoja">
@@ -4535,6 +4547,15 @@ async function runAuto(real){
   } else {
     await autoFlush();
     let n=null;
+    // Si este envío quedó a medias, se ofrece terminarlo: nunca repetirlo a todos sin querer.
+    if(esS){
+      let pend=null;
+      try { pend=((await api("/api/envios?origen=auto&limit=100&report_id="+encodeURIComponent(autoSel))).items||[]).find(h=>h.pendientes); } catch(_){}
+      if(pend){
+        if(await uiConfirm({title:"Este envío todavía no terminó", message:`<b>${plural(pend.enviados||0,"socio")}</b> ya lo ${pend.enviados===1?"recibió":"recibieron"} y ${pend.pendientes===1?"falta <b>1</b>":`faltan <b>${pend.pendientes}</b>`}. Se manda solo ${faltaA(pend.pendientes)}.`, ok:`Mandar ${faltaA(pend.pendientes)}`})) await mandarFaltantes(pend, btn);
+        return;
+      }
+    }
     // Usa los datos precargados (de hace unos minutos como mucho): el envío vuelve a leer todo.
     if(esS){ await refrescarAud(false); n = autoAud && !autoAud.error ? autoAud.recibe : null; }
     if(esS && n===0){ res.innerHTML='<div class="msg error">Todavía no le llega a ningún socio: elegí a quiénes en «Para».</div>'; return; }
@@ -4555,6 +4576,8 @@ async function runAuto(real){
       if(!esS) txt=(test_to?`Prueba enviada a ${esc(test_to)}.`:`Enviado a ${esc(d.sent_to)}.`)+` (${rr.enviados||0} envío/s)`;
       else { const st=d.stats||{}; txt=test_to?`Prueba (1 muestra) enviada a ${esc(test_to)}.`:`Listo: se mandó a ${plural(rr.enviados||0,"socio")}.${st.sin_email?` ${plural(st.sin_email,"socio")} sin email.`:""}`; }
       const err=(rr.resultados||[]).filter(x=>x.status==="error").length;
+      const pe=rr.pendientes||0;
+      if(pe) txt=`Salió a ${plural(rr.enviados||0,"socio")}. ${pe===1?"Falta 1":"Faltan "+pe}: arriba dice cuándo sigue.`;
       res.innerHTML=okMsg(txt)+(err?`<div class="msg error">${plural(err,"mail")} no ${err===1?"salió":"salieron"}: mirá el detalle en «Envíos anteriores».</div>`:"");
     }
   } catch(err){ res.innerHTML=`<div class="msg error">${esc(err.message)}</div>`; }
@@ -4571,8 +4594,8 @@ async function runAuto(real){
 // (destinatarios + mensaje) se pide aparte, recién cuando se despliega.
 const ORIGEN_LBL={auto:'Mails', manual:'Escribir (anterior)', avisos:'Aviso de solicitud'};
 const TRIG_LBL={auto:'Salió solo', manual:'Mandado a mano', prueba:'Prueba', resolucion:'Al resolver'};
-const ST_LBL={sent:'enviado', skipped:'sin email', error:'error', simulado:'simulado'};
-const ST_CLS={sent:'badge green', skipped:'badge gray', error:'badge red', simulado:'badge gray'};
+const ST_LBL={sent:'enviado', skipped:'sin email', error:'no salió', simulado:'simulado', pending:'pendiente', omitido:'no se manda'};
+const ST_CLS={sent:'badge green', skipped:'badge gray', error:'badge red', simulado:'badge gray', pending:'badge orange', omitido:'badge gray'};
 let enviosOrigen="";
 
 function fechaHora(s){
@@ -4597,11 +4620,59 @@ async function loadAutoHistory(rid){
   el.innerHTML=busyLine("Cargando historial…");
   try {
     const d=await api("/api/envios?origen=auto&limit=20&report_id="+encodeURIComponent(rid));
+    if(rid!==autoSel) return;
     renderEnvios(el, d.items||[], "Todavía no hay envíos registrados para este reporte.");
+    pintarPendiente((d.items||[]).find(h=>h.pendientes));
     const ult=(d.items||[]).find(h=>h.ok!==false && !h.test_to && !h.dry_run), u=$("a_ultimo");
     if(ult && u && rid===autoSel) u.textContent=`Último envío: ${fechaHora(ult.ts)} · llegó a ${plural(ult.enviados||0,"destinatario")}`
       + (ult.seguimiento && ult.enviados ? ` · ${ult.aperturas||0} lo abrieron` : "");
   } catch(err){ el.innerHTML=`<div class="msg error">${esc(err.message)}</div>`; }
+}
+// Un envío que no terminó de salir: cuánto falta, por qué y qué va a pasar, sin vueltas.
+const faltaA=n=>n===1?"al socio que falta":`a los ${n} que faltan`;
+function cuandoSigue(h){
+  if(Date.now()-new Date(h.ts).getTime() >= 10*864e5) return "Pasaron más de 10 días, así que ya no sigue solo: decidí si mandarlo.";
+  if(!h.reanudar_desde) return "La app lo retoma sola en unos minutos (entre las 9 y las 20).";
+  const d=new Date(h.reanudar_desde);
+  if(d<=new Date()) return "La app lo retoma sola en unos minutos (entre las 9 y las 20).";
+  return `La app sigue sola el ${d.toLocaleDateString("es-AR",{weekday:"long",timeZone:"America/Argentina/Buenos_Aires"})} ${d.toLocaleDateString("es-AR",{day:"numeric",month:"numeric",timeZone:"America/Argentina/Buenos_Aires"}).replace("-","/")} a las 9. No tenés que hacer nada.`;
+}
+const porQueFalta=h=>h.motivo_pendiente==="limite_dia" ? "Se llegó al máximo de mails por día."
+  : h.motivo_pendiente==="limite_mes" ? "Se llegó al máximo de mails por mes." : "El envío se cortó antes de terminar.";
+function pintarPendiente(h){
+  const el=$("a_pend"); if(!el) return;
+  // Con gente pendiente no se ofrece «Enviar ahora»: lo que corresponde es terminarlo.
+  if($("a_run")) $("a_run").classList.toggle("con-pend", !!h);
+  if(!h){ el.innerHTML=""; return; }
+  const tot=(h.enviados||0)+(h.pendientes||0);
+  el.innerHTML=`<div class="env-pend" role="status"><h3>Salió a ${plural(h.enviados||0,"socio")}. ${h.pendientes===1?"Falta 1":"Faltan "+h.pendientes}.</h3>
+    <p>${porQueFalta(h)} ${cuandoSigue(h)} A quienes ya lo recibieron no les llega de nuevo.</p>
+    <div class="pista"><i style="width:${Math.round(100*(h.enviados||0)/(tot||1))}%"></i></div>
+    <div class="acc"><button type="button" class="primary" id="pendMandar">Mandar ahora ${faltaA(h.pendientes)}</button>
+      <button type="button" class="btn-sec" id="pendVer">Ver quiénes faltan</button>
+      <button type="button" class="btn-sec" id="pendNo">No mandarles</button></div></div>`;
+  $("pendMandar").onclick=()=>mandarFaltantes(h, $("pendMandar"));
+  $("pendVer").onclick=async ()=>{
+    try { const d=await api("/api/envios/"+encodeURIComponent(h.run_id));
+      const f=(d.destinatarios||[]).filter(x=>x.status==="pending");
+      await uiConfirm({title:f.length===1?"Falta 1":`Faltan ${f.length}`, message:`<span style="display:block;max-height:50vh;overflow:auto">${f.map(x=>esc([x.apellido,x.nombre].filter(Boolean).join(", "))+(x.carnet?` <small>N° ${esc(x.carnet)}</small>`:"")).join("<br>")}</span>`, ok:"Cerrar"});
+    } catch(err){ $("a_result").innerHTML=`<div class="msg error">${esc(err.message)}</div>`; } };
+  $("pendNo").onclick=async ()=>{
+    if(!(await uiConfirm({title:"No mandarles", message:`${h.pendientes===1?"Queda 1 socio":"Quedan "+h.pendientes+" socios"} sin recibir este mail. No se puede deshacer.`, ok:"No mandarles", danger:true}))) return;
+    try { await api(`/api/envios/${encodeURIComponent(h.run_id)}/cancelar`,{method:"POST"}); loadAutoHistory(autoSel); }
+    catch(err){ $("a_result").innerHTML=`<div class="msg error">${esc(err.message)}</div>`; } };
+}
+async function mandarFaltantes(h, btn){
+  const res=$("a_result"), rid=autoSel, restore=btn?btnBusy(btn,"Mandando…"):()=>{};
+  res.innerHTML=busyLine("Mandando a los que faltan…","puede tardar un par de minutos; si cerrás la página, sigue igual");
+  let txt;
+  try {
+    const r=await api(`/api/envios/${encodeURIComponent(h.run_id)}/reanudar`,{method:"POST"});
+    tele({tipo:"accion", nombre:"mail_enviado"});
+    txt=okMsg(`Se mandó a ${plural(r.enviados,"socio")} más.${r.pendientes?` Todavía ${r.pendientes===1?"falta 1":"faltan "+r.pendientes}.`:" No queda nadie pendiente."}${r.omitidos?` A ${plural(r.omitidos,"socio")} ya no correspondía mandárselo.`:""}`);
+  } catch(err){ txt=`<div class="msg error">${esc(err.message)}</div>`; }
+  restore();
+  if(autoSel===rid && $("a_result")){ $("a_result").innerHTML=txt; loadAutoHistory(rid); }
 }
 function renderEnvios(el, items, vacio){
   if(!items.length){ el.innerHTML=`<p class="empty">${vacio||"Todavía no hay envíos registrados."}</p>`; return; }
@@ -4618,6 +4689,8 @@ function envioRow(h){
     cifras=`<div class="hist-m"><b>${h.dry_run?(h.simulados||0):(h.enviados||0)}</b><span>${h.dry_run?"simulados":(h.test_to?"prueba":"llegaron")}</span></div>`
       + (h.seguimiento && h.enviados && !h.test_to ? `<div class="hist-m"><b>${h.aperturas||0}</b><span>lo abrieron</span></div>` : "");
     if(h.errores) avisos.push(`<span class="badge orange">${plural(h.errores,"no salió","no salieron")}</span>`);
+    if(h.pendientes) avisos.push(`<span class="badge orange">${h.pendientes===1?"falta 1":"faltan "+h.pendientes}</span>`);
+    if(h.omitidos) avisos.push(`<span class="badge gray">${h.omitidos} no se manda${h.omitidos===1?"":"n"}</span>`);
     if(h.sin_email) avisos.push(`<span class="badge gray">${h.sin_email} sin email</span>`);
     if(h.dry_run) avisos.push('<span class="badge yellow">simulado</span>');
   }

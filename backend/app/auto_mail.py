@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from . import cache
+from . import cache, tracking
 from . import cuotas
 from . import etiquetas
 from . import historial
@@ -674,24 +674,193 @@ async def build_socios(rep: dict, carnet: str | None = None) -> dict:
             "sample": sample, "destinatarios": destinatarios}
 
 
+# ── Envíos que no terminaron de salir ──────────────────────────────────────
+# Un envío a socios se guarda ANTES de empezar, con todos "pendientes", y se va
+# actualizando: si se llega al límite de mails o la app se reinicia, se sabe a quién
+# le falta y `reanudar` sigue solo con esos. A quien ya le salió no se le repite.
+class EnvioEnCurso(RuntimeError):
+    pass
+
+
+_ENVIANDO = asyncio.Lock()
+_PARA = ("para_todos", "incluir_por_vencer", "incluir_pronto", "dias_pronto", "incluir_vencidos",
+         "umbral_atraso", "incluir_cuotas", "umbral_cuota", "elegidos", "excluidos")
+_DIAS_SOLO = 10              # pasado esto ya no sigue solo: lo decide una persona
+_HORA_DESDE, _HORA_HASTA = 9, 20
+_LIMITES = (mail.LIMITE_DIA, mail.LIMITE_MES)
+
+
+def _ahora_ar() -> datetime:
+    return datetime.now(timezone(timedelta(hours=-3)))
+
+
+def _proximo_intento(ahora: datetime) -> str:
+    """El límite diario se renueva a medianoche UTC (21 h acá): se sigue a las 9 del día siguiente."""
+    d = (ahora + timedelta(days=1)).replace(hour=_HORA_DESDE, minute=0, second=0, microsecond=0)
+    return d.isoformat(timespec="seconds")
+
+
+def _guardador(run_id: str, posicion=lambda i: i):
+    """Va guardando los resultados de a 10 mientras se manda. Corre en el hilo del envío."""
+    cola: dict[int, dict] = {}
+
+    def guardar(forzar: bool = True) -> None:
+        if not cola or (not forzar and len(cola) < 10):
+            return
+        try:
+            historial.actualizar(run_id, dict(cola))
+            cola.clear()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo guardar el avance del envío: %s", exc)
+
+    def on_result(res: dict) -> None:
+        if res.get("status") != "pending":
+            cola[posicion(res["idx"])] = {"status": res["status"], "detail": res.get("detail", "")}
+            guardar(False)
+
+    return on_result, guardar
+
+
+def _cierre(resumen_pend: int, motivos: set) -> dict:
+    """Los datos del envío al terminar una tanda."""
+    if not resumen_pend:
+        return {"reanudar_desde": None, "motivo_pendiente": None}
+    limite = next((m for m in _LIMITES if m in motivos), None)
+    return {"reanudar_desde": _proximo_intento(_ahora_ar()) if limite else None,
+            "motivo_pendiente": limite or mail.VELOCIDAD}
+
+
+async def reanudar(run_id: str) -> dict:
+    """Sigue un envío: se lo manda solo a los pendientes, con sus datos de este momento."""
+    if _ENVIANDO.locked():
+        raise EnvioEnCurso("Hay un envío saliendo en este momento. Esperá a que termine.")
+    async with _ENVIANDO:
+        run = historial.crudo(run_id)
+        if not run:
+            raise ValueError("Ese envío ya no está en el historial.")
+        dests = run.get("destinatarios") or []
+        faltan = [i for i, d in enumerate(dests) if d.get("status") == "pending"]
+        if not faltan:
+            return {"enviados": 0, "pendientes": 0}
+        rep = get_report(run.get("report_id")) or {}
+        para = {**(run.get("para") or {k: rep.get(k) for k in _PARA})}
+        # Si después sacaron a alguien de la lista, se respeta.
+        para["excluidos"] = list(para.get("excluidos") or []) + list(rep.get("excluidos") or [])
+        usa_cuota = etiquetas.usadas(run.get("subject_tpl"), run.get("body_tpl"),
+                                     *[d.get("body") for d in dests]) & etiquetas.CUOTA_SOCIO
+        filas = {_norm(f["carnet"]): f for f in _clasificar(
+            para, await _datos_socios(bool(usa_cuota or para.get("incluir_cuotas"))))}
+        recs, pos, cambios = [], [], {}
+        for i in faltan:
+            d = dests[i]
+            f = filas.get(_norm(d.get("carnet")))
+            if not f or f["excluido"] or not f["motivos"]:
+                cambios[i] = {"status": "omitido", "detail": "Se dio de baja antes de mandárselo." if not f
+                              else "Ya no corresponde mandárselo." if not f["excluido"] else "Lo sacaron de la lista."}
+                continue
+            r = _recipient(f)
+            r.update(subject=d.get("subject"), body=d.get("body"),
+                     clave=f"{run_id}-{i}-{int(d.get('intentos') or 0)}")
+            if run.get("seguimiento"):
+                r["track_url"] = tracking.pixel_url(run_id, i)
+            recs.append(r)
+            pos.append(i)
+            cambios[i] = {"email": r["email"] or "", "vars": {k: historial._clip(v) for k, v in r["vars"].items()}}
+        historial.actualizar(run_id, cambios)
+        on_result, guardar = _guardador(run_id, lambda i: pos[i])
+        res = await mail.send_campaign(run.get("subject_tpl") or "", run.get("body_tpl") or "", recs,
+                                       dry_run=False, reanudable=True, on_result=on_result)
+        guardar()
+        final, motivos = {}, set()
+        for x in res["resultados"]:
+            i = pos[x["idx"]]
+            final[i] = {"status": x["status"], "detail": x.get("detail", ""), "motivo": x.get("motivo")}
+            if x["status"] == "pending":
+                motivos.add(x.get("motivo"))
+                final[i]["intentos"] = int(dests[i].get("intentos") or 0) + 1
+        fin = {"completado": historial._now()} if not res["pendientes"] else {}
+        historial.actualizar(run_id, final, **_cierre(res["pendientes"], motivos), **fin)
+        return {"enviados": res["enviados"], "pendientes": res["pendientes"],
+                "omitidos": sum(1 for c in cambios.values() if c.get("status") == "omitido")}
+
+
+def cancelar_pendientes(run_id: str) -> int:
+    """Decidieron no mandárselo a los que faltan."""
+    if _ENVIANDO.locked():
+        raise EnvioEnCurso("Hay un envío saliendo en este momento. Esperá a que termine.")
+    run = historial.crudo(run_id)
+    if not run:
+        raise ValueError("Ese envío ya no está en el historial.")
+    cambios = {i: {"status": "omitido", "detail": "Se decidió no mandárselo."}
+               for i, d in enumerate(run.get("destinatarios") or []) if d.get("status") == "pending"}
+    historial.actualizar(run_id, cambios, reanudar_desde=None, motivo_pendiente=None)
+    return len(cambios)
+
+
+async def reanudar_pendientes() -> None:
+    """Lo corre el programador: sigue los envíos que quedaron a medias, en horario razonable."""
+    ahora = _ahora_ar()
+    # Solo con Resend: tiene la protección contra repetidos que hace seguro retomar sin nadie mirando.
+    if (settings.mail_provider or "").lower() != "resend":
+        return
+    if settings.mail_dry_run or _ENVIANDO.locked() or not (_HORA_DESDE <= ahora.hour < _HORA_HASTA):
+        return
+    for h in historial.con_pendientes():
+        try:
+            if (ahora - datetime.fromisoformat(h["ts"])).days >= _DIAS_SOLO:
+                continue
+            if h.get("reanudar_desde") and datetime.fromisoformat(h["reanudar_desde"]) > ahora:
+                continue
+            r = await reanudar(h["run_id"])
+            logger.info("Envío «%s» retomado: %s", h.get("titulo"), r)
+            if r["pendientes"]:
+                return                     # sigue el límite: no insistir con los demás
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo retomar el envío %s: %s", h.get("run_id"), exc)
+
+
 async def run_socios(rep: dict, test_to: str | None = None, run_id: str = "",
-                     dry_run: bool = False) -> dict:
+                     dry_run: bool = False, comun: dict | None = None) -> dict:
     data = await _socios_recipients(rep)
     recs = data["recipients"]
     if test_to:
         recs = recs[:1]   # prueba: una sola muestra
     body_tpl = _body_tpl(rep)
     seguimiento = historial.aplicar_seguimiento(recs, run_id) if run_id else False
-    res = await mail.send_campaign(rep["subject"], body_tpl, recs, dry_run=dry_run, test_to=test_to)
+    real = bool(comun) and not test_to and not dry_run
+    if real:
+        # Queda anotado antes de empezar: si algo lo corta, se sabe a quién le falta.
+        dests = historial.destinatarios(recs, [])
+        for i, (d, r) in enumerate(zip(dests, recs)):
+            d["status"] = "pending" if r.get("email") else "skipped"
+            d["detail"] = "" if r.get("email") else "socio sin email"
+            r["clave"] = f"{run_id}-{i}-0"
+        historial.save_run(**comun, subject_tpl=rep["subject"], body_tpl=body_tpl, dests=dests,
+                           seguimiento=seguimiento, para={k: rep.get(k) for k in _PARA})
+        on_result, guardar = _guardador(run_id)
+        res = await mail.send_campaign(rep["subject"], body_tpl, recs, dry_run=False, test_to=None,
+                                       reanudable=True, on_result=on_result)
+        guardar()
+    else:
+        res = await mail.send_campaign(rep["subject"], body_tpl, recs, dry_run=dry_run, test_to=test_to)
     # Completa el nombre en cada resultado (para el historial "a quién se envió").
     for x in res.get("resultados", []):
         i = x.get("idx")
         if not x.get("nombre") and isinstance(i, int) and 0 <= i < len(recs):
             x["nombre"] = (recs[i].get("vars") or {}).get("nombre", "")
+    if real:
+        final, motivos = {}, set()
+        for x in res.get("resultados", []):
+            final[x["idx"]] = {"status": x["status"], "detail": x.get("detail", ""), "motivo": x.get("motivo")}
+            if x["status"] == "pending":
+                motivos.add(x.get("motivo"))
+                final[x["idx"]]["intentos"] = 1
+        h = historial.actualizar(run_id, final, **_cierre(res.get("pendientes", 0), motivos)) or {}
+        res["reanudar_desde"] = h.get("reanudar_desde")
     return {"stats": {"socios": len(data["recipients"]), "con_email": data["con_email"],
                       "sin_email": data["sin_email"], "prueba": bool(test_to)}, "result": res,
             "_hist": {"recipients": recs, "subject_tpl": rep["subject"],
-                      "body_tpl": body_tpl, "seguimiento": seguimiento}}
+                      "body_tpl": body_tpl, "seguimiento": seguimiento, "guardado": real}}
 
 
 # ── Dispatch ────────────────────────────────────────────────────────────────
@@ -704,12 +873,24 @@ async def preview_report(rep: dict, carnet: str | None = None) -> dict:
 
 
 async def run_report(rep: dict, test_to: str | None = None, trigger: str = "manual",
-                     usuario: str = "", dry_run: bool | None = None) -> dict:
+                     usuario: str = "", dry_run: bool | None = None, _retenido: bool = False) -> dict:
     """Ejecuta el reporte y deja constancia en el historial (también si falla).
 
     `dry_run=None` toma el valor de MAIL_DRY_RUN, igual que la pestaña Mails:
     en true simula el envío y no manda nada de verdad.
     """
+    real_socios = rep["tipo"] == "socios" and not test_to and not (
+        settings.mail_dry_run if dry_run is None else bool(dry_run))
+    if real_socios and not _retenido:
+        if _ENVIANDO.locked():
+            raise EnvioEnCurso("Hay un envío saliendo en este momento. Esperá a que termine.")
+        async with _ENVIANDO:
+            return await run_report(rep, test_to, trigger, usuario, dry_run, _retenido=True)
+    if real_socios:
+        falta = historial.con_pendientes(rep.get("id"))
+        if falta:
+            raise EnvioEnCurso(f"Este envío todavía no terminó: faltan {falta[0]['pendientes']}. "
+                               "Mandalo a los que faltan, o elegí no mandarles, antes de empezar uno nuevo.")
     run_id = historial.new_run_id()
     trig = "prueba" if test_to else trigger
     dry = settings.mail_dry_run if dry_run is None else bool(dry_run)
@@ -718,17 +899,22 @@ async def run_report(rep: dict, test_to: str | None = None, trigger: str = "manu
              "usuario": usuario, "test_to": test_to, "dry_run": dry}
     try:
         out = await (run_interno(rep, test_to, run_id, dry) if rep["tipo"] == "interno"
-                     else run_socios(rep, test_to, run_id, dry))
+                     else run_socios(rep, test_to, run_id, dry, comun))
     except Exception as exc:
+        # Si ya estaba anotado, no se toca a los pendientes: se marca el motivo y se retoma.
+        if historial.crudo(run_id):
+            historial.actualizar(run_id, error=str(exc))
+            raise
         historial.record(**comun, subject_tpl=rep.get("subject", ""), body_tpl=rep.get("body", ""),
                          dests=[], ok=False, error=str(exc))
         raise
     h = out.pop("_hist")
     if not test_to and not dry:
         _marcar_envio(rep.get("id"))
-    historial.record(**comun, subject_tpl=h["subject_tpl"], body_tpl=h["body_tpl"],
-                     dests=historial.destinatarios(h["recipients"], out["result"].get("resultados", [])),
-                     seguimiento=h["seguimiento"])
+    if not h.get("guardado"):
+        historial.record(**comun, subject_tpl=h["subject_tpl"], body_tpl=h["body_tpl"],
+                         dests=historial.destinatarios(h["recipients"], out["result"].get("resultados", [])),
+                         seguimiento=h["seguimiento"])
     out["run_id"] = run_id
     return out
 
